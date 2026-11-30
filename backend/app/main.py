@@ -1466,6 +1466,7 @@ async def trigger_pipeline_webhook(request: Request):
 # ==============================================================================
 # DEVSECOPS CREWAI AUDIT TOOL ENDPOINTS
 # ==============================================================================
+from app.devsecops.site_lens import MAX_URL_LENGTH, SiteInventory, SiteLensTargetError, crawl_site
 from app.devsecops.service import (
     start_audit_run,
     next_guided_stage,
@@ -1481,6 +1482,19 @@ class AuditLaunchRequest(BaseModel):
     mode: str = "guided"
     provider: str = "gemini"
     scan_depth: Literal["standard", "deep", "aggressive"] = "deep"
+
+
+class SiteLensRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=MAX_URL_LENGTH)
+
+
+@app.post("/api/devsecops/site-lens")
+def devsecops_site_lens(req: SiteLensRequest) -> SiteInventory:
+    try:
+        return crawl_site(req.url)
+    except SiteLensTargetError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @app.get("/api/devsecops/audit/status")
 async def devsecops_audit_status():

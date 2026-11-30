@@ -5,6 +5,7 @@ import { API_URL, apiFetch as fetch, getCachedData, setCachedData } from "@/lib/
 import MarkdownReport, { stripEmojis, normalizeMarkdownText } from "@/components/MarkdownReport";
 import { AuditObservations, type AuditFinding } from "@/components/AuditObservations";
 import { PipelineChecks, type ManualPipelineStatus, type PipelineRun } from "@/components/PipelineChecks";
+import { SiteLens } from "@/components/SiteLens";
 import { HoverCard, HoverTileOverlay, handleSpotlightMove } from "@/components/ui/HoverCard";
 import {
   Activity,
@@ -168,7 +169,7 @@ export default function DevSecOpsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [connectionError, setConnectionError] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<"assessment" | "observations" | "pipeline">("assessment");
+  const [workspaceTab, setWorkspaceTab] = useState<"assessment" | "sitelens" | "observations" | "pipeline">("assessment");
   const [activeTab, setActiveTab] = useState<string>("Overview");
   const [notice, setNotice] = useState<{ type: "error" | "info"; text: string } | null>(null);
 
@@ -650,6 +651,7 @@ export default function DevSecOpsPage() {
       <nav aria-label="Assessment workspace sections" className="border-b border-border flex items-center gap-1 overflow-x-auto">
         {[
           { id: "assessment" as const, label: "Assessment & Report", count: null },
+          { id: "sitelens" as const, label: "SiteLens", count: null },
           { id: "observations" as const, label: "Audit Observations", count: findingsLoading ? null : findings.length },
           { id: "pipeline" as const, label: "Pipeline Security Checks", count: pipelineLoading ? null : pipelineRuns.length },
         ].map((tab) => {
@@ -659,6 +661,7 @@ export default function DevSecOpsPage() {
               key={tab.id}
               type="button"
               onClick={() => setWorkspaceTab(tab.id)}
+              aria-current={active ? "true" : undefined}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? "border-blue-600 text-slate-900 font-semibold"
@@ -1270,6 +1273,10 @@ export default function DevSecOpsPage() {
       )}
         </>
       )}
+
+      <div hidden={workspaceTab !== "sitelens"}>
+        <SiteLens />
+      </div>
 
       {workspaceTab === "observations" && (
         <AuditObservations
