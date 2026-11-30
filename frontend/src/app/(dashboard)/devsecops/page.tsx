@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { API_URL, apiFetch as fetch, getCachedData, setCachedData } from "@/lib/api";
 import MarkdownReport, { stripEmojis, normalizeMarkdownText } from "@/components/MarkdownReport";
 import { AuditObservations, type AuditFinding } from "@/components/AuditObservations";
@@ -159,6 +159,7 @@ export default function DevSecOpsPage() {
   const [pipelineError, setPipelineError] = useState(false);
   const [manualPipelineStatus, setManualPipelineStatus] = useState<ManualPipelineStatus | null>(cachedManual);
   const [manualPipelineError, setManualPipelineError] = useState(false);
+  const lastManualRun = useRef(cachedManual?.run_id ?? null);
 
   const [target, setTarget] = useState(cachedAudit?.target ?? "");
   const [authorized, setAuthorized] = useState(false);
@@ -173,7 +174,41 @@ export default function DevSecOpsPage() {
   const [activeTab, setActiveTab] = useState<string>("Overview");
   const [notice, setNotice] = useState<{ type: "error" | "info"; text: string } | null>(null);
 
-  const fetchStatus = useCallback(async () => {
+  const loadFindings = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_URL}/api/devsecops/findings`);
+      if (!response.ok) throw new Error("Audit observations unavailable");
+      const data = await response.json();
+      if (!Array.isArray(data.findings)) throw new Error("Invalid observations response");
+      setFindings(data.findings);
+      setCachedData("/api/devsecops/findings", data.findings);
+      setFindingsError(false);
+    } catch (err) {
+      console.error("Failed to fetch audit findings:", err);
+      setFindingsError(true);
+    } finally {
+      setFindingsLoading(false);
+    }
+  }, []);
+
+  const loadRuns = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_URL}/api/devsecops/runs`);
+      if (!response.ok) throw new Error("Pipeline runs unavailable");
+      const data = await response.json();
+      if (!Array.isArray(data.runs)) throw new Error("Invalid pipeline runs response");
+      setPipelineRuns(data.runs);
+      setCachedData("/api/devsecops/runs", data.runs);
+      setPipelineError(false);
+    } catch (err) {
+      console.error("Failed to fetch pipeline runs:", err);
+      setPipelineError(true);
+    } finally {
+      setPipelineLoading(false);
+    }
+  }, []);
+
+  const fetchStatus = useCallback(async (includeHistory = true) => {
     const loadAudit = async () => {
       try {
         const res = await fetch(`${API_URL}/api/devsecops/audit/status`);
@@ -185,48 +220,11 @@ export default function DevSecOpsPage() {
         if (data.target) {
           setTarget((prev) => (prev ? prev : data.target));
         }
-        return data.status === "running" || data.status === "queued";
       } catch (err) {
         console.error("Failed to fetch audit status:", err);
         setConnectionError(true);
-        return false;
       }
     };
-
-    const loadFindings = async () => {
-      try {
-        const response = await fetch(`${API_URL}/api/devsecops/findings`);
-        if (!response.ok) throw new Error("Audit observations unavailable");
-        const data = await response.json();
-        if (!Array.isArray(data.findings)) throw new Error("Invalid observations response");
-        setFindings(data.findings);
-        setCachedData("/api/devsecops/findings", data.findings);
-        setFindingsError(false);
-      } catch (err) {
-        console.error("Failed to fetch audit findings:", err);
-        setFindingsError(true);
-      } finally {
-        setFindingsLoading(false);
-      }
-    };
-
-    const loadRuns = async () => {
-      try {
-        const response = await fetch(`${API_URL}/api/devsecops/runs`);
-        if (!response.ok) throw new Error("Pipeline runs unavailable");
-        const data = await response.json();
-        if (!Array.isArray(data.runs)) throw new Error("Invalid pipeline runs response");
-        setPipelineRuns(data.runs);
-        setCachedData("/api/devsecops/runs", data.runs);
-        setPipelineError(false);
-      } catch (err) {
-        console.error("Failed to fetch pipeline runs:", err);
-        setPipelineError(true);
-      } finally {
-        setPipelineLoading(false);
-      }
-    };
-
     const loadManualStatus = async () => {
       try {
         const response = await fetch(`${API_URL}/api/devsecops/runs/manual/status`);
@@ -235,11 +233,12 @@ export default function DevSecOpsPage() {
         setManualPipelineStatus(data);
         setCachedData("/api/devsecops/runs/manual/status", data);
         setManualPipelineError(false);
-        return data.status === "running";
+        const newRun = data.run_id && lastManualRun.current !== data.run_id;
+        lastManualRun.current = data.run_id;
+        if (newRun && !includeHistory) await loadRuns();
       } catch (err) {
         console.error("Failed to fetch manual pipeline status:", err);
         setManualPipelineError(true);
-        return false;
       }
     };
 
@@ -247,9 +246,9 @@ export default function DevSecOpsPage() {
       loadAudit(),
       loadManualStatus(),
       loadFindings(),
-      loadRuns(),
+      includeHistory ? loadRuns() : undefined,
     ]);
-  }, []);
+  }, [loadFindings, loadRuns]);
 
   const isActiveWork =
     audit?.status === "running" ||
@@ -257,18 +256,25 @@ export default function DevSecOpsPage() {
     manualPipelineStatus?.status === "running";
 
   useEffect(() => {
-    void fetchStatus();
+    const timer = setTimeout(() => void fetchStatus(), 0);
+    return () => clearTimeout(timer);
   }, [fetchStatus]);
 
   useEffect(() => {
     const delayMs = isActiveWork ? 2500 : 30000;
     const interval = setInterval(() => {
       if (typeof document === "undefined" || !document.hidden) {
-        void fetchStatus();
+        void fetchStatus(!isActiveWork);
       }
     }, delayMs);
     return () => clearInterval(interval);
   }, [fetchStatus, isActiveWork]);
+
+  function openWorkspaceTab(tab: typeof workspaceTab) {
+    setWorkspaceTab(tab);
+    if (tab === "observations") void loadFindings();
+    if (tab === "pipeline") void fetchStatus();
+  }
 
   const handleManualRefresh = async () => {
     setRefreshing(true);
@@ -372,7 +378,7 @@ export default function DevSecOpsPage() {
         item.target === finding.target && item.title === finding.title ? { ...item, status: "Resolved" } : item
       )
     );
-    void fetchStatus();
+    void loadFindings();
     return result.resolved_observations;
   };
 
@@ -490,7 +496,7 @@ export default function DevSecOpsPage() {
           className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900"
         >
           <span>Unable to refresh assessment status. Displayed data may be out of date.</span>
-          <button type="button" onClick={fetchStatus} className="font-semibold underline">
+          <button type="button" onClick={() => void fetchStatus()} className="font-semibold underline">
             Retry
           </button>
         </div>
@@ -581,7 +587,7 @@ export default function DevSecOpsPage() {
 
         <button
           type="button"
-          onClick={() => setWorkspaceTab("observations")}
+          onClick={() => openWorkspaceTab("observations")}
           onMouseMove={handleSpotlightMove}
           className="relative overflow-hidden group p-4 text-left transition-colors duration-300 flex flex-col justify-between gap-1.5"
         >
@@ -604,7 +610,7 @@ export default function DevSecOpsPage() {
 
         <button
           type="button"
-          onClick={() => setWorkspaceTab("pipeline")}
+          onClick={() => openWorkspaceTab("pipeline")}
           onMouseMove={handleSpotlightMove}
           className="relative overflow-hidden group p-4 text-left transition-colors duration-300 flex flex-col justify-between gap-1.5"
         >
@@ -660,7 +666,7 @@ export default function DevSecOpsPage() {
             <button
               key={tab.id}
               type="button"
-              onClick={() => setWorkspaceTab(tab.id)}
+              onClick={() => openWorkspaceTab(tab.id)}
               aria-current={active ? "true" : undefined}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 active
@@ -1275,7 +1281,7 @@ export default function DevSecOpsPage() {
       )}
 
       <div hidden={workspaceTab !== "sitelens"}>
-        <SiteLens />
+        <SiteLens onObservationsUpdated={loadFindings} />
       </div>
 
       {workspaceTab === "observations" && (
@@ -1283,8 +1289,9 @@ export default function DevSecOpsPage() {
           findings={findings}
           loading={findingsLoading}
           loadError={findingsError}
-          onRetry={() => void fetchStatus()}
+          onRetry={loadFindings}
           onResolve={resolveFinding}
+          onOpenSiteLens={() => setWorkspaceTab("sitelens")}
           defaultOpen
         />
       )}

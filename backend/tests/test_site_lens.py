@@ -274,6 +274,7 @@ def test_https_pool_keeps_original_identity_on_pinned_public_address(monkeypatch
 
 def test_site_lens_api_keeps_continuations_with_the_owner_and_replays_a_batch(monkeypatch):
     import app.main as main
+    from app.devsecops import service
 
     async def run_inline(handler, *args, **kwargs):
         return handler(*args, **kwargs)
@@ -284,7 +285,21 @@ def test_site_lens_api_keeps_continuations_with_the_owner_and_replays_a_batch(mo
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     SQLModel.metadata.create_all(engine)
     monkeypatch.setattr(main, "engine", engine)
+    monkeypatch.setattr(service, "engine", engine)
+
+    async def test_session():
+        with Session(engine) as session:
+            yield session
+
+    monkeypatch.setitem(main.app.dependency_overrides, main.get_session, test_session)
     _, responses = linked_site(37)
+    responses.update({
+        "/": response('<title>Documentation</title><a href="/missing">Missing</a><a href="/page-1">Next</a>'),
+        "/page-36": response('<a href="/delisted">Delisted</a><a href="/busy">Busy</a>'),
+        "/missing": response(status=404),
+        "/delisted": response(status=410),
+        "/busy": response(status=503),
+    })
     pool = SitePool(responses)
     monkeypatch.setattr(site_lens, "_open_pool", lambda target: pool)
 
@@ -314,6 +329,8 @@ def test_site_lens_api_keeps_continuations_with_the_owner_and_replays_a_batch(mo
                 assert inventory["target"].rstrip("/") == "https://example.test"
                 assert inventory["pages"][0]["title"] == "Documentation"
                 assert isinstance(inventory["next_batch"], int)
+                first_findings = (await client.get("/api/devsecops/findings", headers=headers)).json()["findings"]
+                assert [finding["target"] for finding in first_findings] == ["https://example.test/missing"]
 
                 next_endpoint = f"{endpoint}/{inventory['crawl_id']}/continue"
                 batch = {"batch": inventory["next_batch"]}
@@ -335,6 +352,21 @@ def test_site_lens_api_keeps_continuations_with_the_owner_and_replays_a_batch(mo
                 assert replayed.status_code == 200
                 assert replayed.json() == continued.json()
                 assert pool.requests == requests_after_continue
+
+                findings = (await client.get("/api/devsecops/findings", headers=headers)).json()["findings"]
+                assert len(findings) == 2
+                by_target = {finding["target"]: finding for finding in findings}
+                delisted = by_target["https://example.test/delisted"]
+                assert delisted["severity"] == "INFO"
+                assert delisted["run_id"] == f"SITELENS-{inventory['crawl_id']}"
+                assert "HTTP 410" in delisted["evidence"] and "https://example.test/page-36" in delisted["evidence"]
+                assert (await client.get("/api/risk", headers=headers)).json()["breakdown"]["audit_risk"] == 0
+                assert (await client.get("/api/alerts", headers=headers)).json()["alerts"] == []
+
+                resolved = await client.post(f"/api/devsecops/findings/{delisted['id']}/resolve", headers=headers)
+                assert resolved.json()["resolved_observations"] == 1
+                findings = (await client.get("/api/devsecops/findings", headers=headers)).json()["findings"]
+                assert next(finding for finding in findings if finding["id"] == delisted["id"])["status"] == "Resolved"
 
         asyncio.run(exercise())
     finally:

@@ -14,7 +14,7 @@ The first registered account becomes the account for the installation; public se
 
 For GitHub webhooks, set `GITHUB_WEBHOOK_SECRET` on the backend and configure the same secret in GitHub. The pipeline webhook accepts a valid GitHub SHA-256 signature or a signed-in user's bearer token. Other API endpoints require a bearer session. Use HTTPS for deployed installations.
 
-Pipeline scans use Bandit on backend code, pip-audit on the installed local Python environment, optional Gitleaks on backend source, and optional Trivy on backend container configuration. Install Gitleaks and Trivy in the backend environment to enable those checks; they are not included in the current Docker image. Trivy checks configuration rather than a built image. pip-audit needs network access to the advisory service. A missing or failed scanner is reported as incomplete, not as a pass. These checks examine the backend server's files and environment, not the commit named in a webhook.
+Pipeline scans use Bandit on backend Python code, pip-audit on installed backend Python packages, Gitleaks on backend source, and Trivy on backend container configuration. The backend Docker image includes all four scanners. For a local virtual environment, install `backend/requirements.txt` and make the Gitleaks and Trivy binaries available on `PATH`. pip-audit needs network access to PyPI's advisory service. The pipeline records an incomplete result if a check cannot finish and no check reports a failure. Scans use the deployed backend checkout and environment. The commit named in a GitHub webhook identifies the trigger.
 
 ---
 

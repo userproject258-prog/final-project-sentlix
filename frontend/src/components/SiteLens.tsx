@@ -95,7 +95,7 @@ function CrawlError({ message }: { message: string }) {
   );
 }
 
-export function SiteLens() {
+export function SiteLens({ onObservationsUpdated }: { onObservationsUpdated?: () => void }) {
   const [url, setUrl] = useState("");
   const [loading, setLoading] = useState<"start" | "continue" | null>(null);
   const [result, setResult] = useState<CrawlResult | null>(null);
@@ -129,6 +129,9 @@ export function SiteLens() {
       const data = (await response.json()) as CrawlResult;
       if (!Array.isArray(data?.pages) || (continuation && data.crawl_id !== continuation.id)) {
         throw new Error("Invalid SiteLens response");
+      }
+      if (data.pages.some((page) => page.found_on && (page.status === 404 || page.status === 410))) {
+        onObservationsUpdated?.();
       }
       if (!continuation) {
         setResult(data);

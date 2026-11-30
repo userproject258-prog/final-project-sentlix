@@ -4,6 +4,7 @@ import ipaddress
 import re
 import socket
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.message import Message
 from fnmatch import translate
@@ -457,6 +458,7 @@ _busy_owners: set[int] = set()
 
 def _run_site_batch(
     owner_id: int, batch: int, *, new: SiteCrawl | None = None, crawl_id: str | None = None,
+    on_batch: Callable[[SiteInventory], None] | None = None,
 ) -> SiteInventory:
     with _crawl_lock:
         stale_before = monotonic() - CRAWL_IDLE_SECONDS
@@ -473,6 +475,8 @@ def _run_site_batch(
 
     try:
         result = crawl.next_batch(batch)
+        if on_batch is not None:
+            on_batch(result)
         with _crawl_lock:
             _crawls_by_owner[owner_id] = crawl
         return result
@@ -482,12 +486,16 @@ def _run_site_batch(
             _busy_owners.remove(owner_id)
 
 
-def crawl_site(url: str, *, owner_id: int | None = None) -> SiteInventory:
+def crawl_site(
+    url: str, *, owner_id: int | None = None, on_batch: Callable[[SiteInventory], None] | None = None,
+) -> SiteInventory:
     crawl = SiteCrawl(url)
     if owner_id is None:
         return crawl.next_batch(0)
-    return _run_site_batch(owner_id, 0, new=crawl)
+    return _run_site_batch(owner_id, 0, new=crawl, on_batch=on_batch)
 
 
-def continue_site_crawl(owner_id: int, crawl_id: str, batch: int) -> SiteInventory:
-    return _run_site_batch(owner_id, batch, crawl_id=crawl_id)
+def continue_site_crawl(
+    owner_id: int, crawl_id: str, batch: int, *, on_batch: Callable[[SiteInventory], None] | None = None,
+) -> SiteInventory:
+    return _run_site_batch(owner_id, batch, crawl_id=crawl_id, on_batch=on_batch)

@@ -2,144 +2,292 @@ import uuid
 import subprocess
 import json
 import os
+import re
 import sys
 import shutil
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from pathlib import Path
+from typing import Dict, Any
 from app.models.core import PipelineRun, PipelineScanDetail, AuditReport, AuditFinding, Alert
 from sqlmodel import Session, select
 from app.database import engine
 
-def run_real_sast_scan() -> Dict[str, Any]:
-    """Runs bandit static code security analysis on backend application codebase."""
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+BACKEND_SOURCE = BACKEND_DIR / "app"
+
+
+def _scanner_executable(name: str) -> str | None:
+    for directory in (Path(sys.executable).parent, BACKEND_DIR / "venv" / "bin"):
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which(name)
+
+
+def _scan_file(path: object, scope: Path) -> str | None:
+    if not isinstance(path, str) or not path or not path.isprintable():
+        return None
     try:
-        backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        venv_bandit = os.path.join(os.path.dirname(backend_dir), "venv", "bin", "bandit")
-        cmd = [venv_bandit if os.path.exists(venv_bandit) else "bandit", "-r", backend_dir, "-f", "json"]
-        
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        # Bandit returns 1 when findings exist; other exit codes indicate an error.
+        resolved = (scope / path).resolve()
+        if resolved.is_relative_to(scope):
+            return resolved.relative_to(BACKEND_DIR).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _rule_id(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value):
+        return value
+    return None
+
+
+def _finding(
+    *, rule: object, title: object, severity: object, path: object, line: object, scope: Path,
+    confidence: object = None,
+) -> dict[str, Any]:
+    rule_id = _rule_id(rule)
+    return {
+        "rule_id": rule_id,
+        "title": " ".join(title.split())[:160] if isinstance(title, str) and title.strip() else rule_id,
+        "severity": severity if severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW") else None,
+        "confidence": confidence if confidence in ("HIGH", "MEDIUM", "LOW") else None,
+        "path": _scan_file(path, scope),
+        "line": line if type(line) is int and line > 0 else None,
+    }
+
+
+def run_real_sast_scan() -> Dict[str, Any]:
+    """Run Bandit on the backend application and retain location-only findings."""
+    scan = {"engine": "Bandit", "scope": "Backend Python application source"}
+    executable = _scanner_executable("bandit")
+    if not executable:
+        return {**scan, "status": "NOT RUN", "reason": "Scanner is not installed"}
+    try:
+        proc = subprocess.run(
+            [executable, "-r", str(BACKEND_SOURCE), "-f", "json"],
+            capture_output=True, text=True, timeout=120,
+        )
         if proc.returncode not in (0, 1):
-            raise RuntimeError(proc.stderr.strip() or f"Bandit exited with code {proc.returncode}")
+            return {**scan, "status": "ERROR", "reason": "Bandit could not complete the scan."}
         data = json.loads(proc.stdout)
-        if not isinstance(data.get("metrics", {}).get("_totals"), dict):
-            raise ValueError("Bandit output did not contain scan metrics")
-                
-        metrics = data.get("metrics", {}).get("_totals", {})
+        if not isinstance(data, dict) or not isinstance(data.get("metrics"), dict):
+            raise ValueError("Invalid Bandit report")
+        metrics = data["metrics"].get("_totals")
+        errors = data.get("errors")
+        results = data.get("results")
+        if not isinstance(metrics, dict) or not isinstance(errors, list) or not isinstance(results, list):
+            raise ValueError("Incomplete Bandit report")
         high_sev = metrics.get("SEVERITY.HIGH", 0)
         med_sev = metrics.get("SEVERITY.MEDIUM", 0)
-        
-        status = "PASSED"
-        if high_sev > 0:
-            status = "FAILED"
-        elif med_sev > 0:
-            status = "WARNING"
-            
+        files_scanned = len(data["metrics"]) - 1
+        findings = [
+            _finding(
+                rule=item["test_id"], title=item["test_name"].replace("_", " "),
+                severity=item["issue_severity"], confidence=item["issue_confidence"],
+                path=item["filename"], line=item["line_number"], scope=BACKEND_SOURCE,
+            )
+            for item in results
+        ]
+        reason = "Bandit could not scan every Python file." if errors else (
+            "Bandit did not scan any Python files." if not files_scanned else None
+        )
+        status = "FAILED" if high_sev > 0 else "INCOMPLETE" if reason else "WARNING" if med_sev > 0 else "PASSED"
         return {
-            "status": status,
+            **scan, "status": status, "reason": reason, "findings": findings,
             "high_issues": high_sev,
             "medium_issues": med_sev,
             "low_issues": metrics.get("SEVERITY.LOW", 0),
             "loc_scanned": metrics.get("loc", 0),
-            "engine": "Bandit SAST v1.9"
+            "files_scanned": files_scanned,
+            "files_skipped": len(errors),
         }
-    except Exception as e:
-        return {"status": "ERROR", "error": str(e), "engine": "Bandit"}
+    except subprocess.TimeoutExpired:
+        return {**scan, "status": "ERROR", "reason": "Bandit timed out."}
+    except OSError:
+        return {**scan, "status": "ERROR", "reason": "Bandit could not start."}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {**scan, "status": "ERROR", "reason": "Bandit returned an invalid or incomplete report."}
+
 
 def run_dependency_scan() -> Dict[str, Any]:
-    """Audit installed Python packages; requires a reachable advisory service."""
-    executable = shutil.which("pip-audit")
+    """Check installed Python packages against the PyPI advisory feed."""
+    scan = {"engine": "pip-audit", "scope": "Installed backend Python packages"}
+    executable = _scanner_executable("pip-audit")
     if not executable:
-        return {"status": "NOT RUN", "engine": "pip-audit", "reason": "Scanner is not installed"}
+        return {**scan, "status": "NOT RUN", "reason": "Scanner is not installed"}
     try:
-        proc = subprocess.run([executable, "--local", "--format", "json"], capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(
+            [
+                executable, "--local", "--format", "json", "--vulnerability-service", "pypi",
+                "--desc", "off", "--progress-spinner", "off", "--output", "stdout",
+            ],
+            capture_output=True, text=True, timeout=180,
+        )
         data = json.loads(proc.stdout)
-        dependencies = data.get("dependencies")
+        dependencies = data.get("dependencies") if isinstance(data, dict) else None
         if proc.returncode not in (0, 1) or not isinstance(dependencies, list):
-            raise ValueError("Invalid output or scanner failure")
-        if any(not isinstance(d, dict) or not isinstance(d.get("vulns"), list) for d in dependencies):
-            raise ValueError("Incomplete dependency results")
-        vulnerabilities = [{"package": d.get("name"), "version": d.get("version"), "id": v.get("id"),
-                            "fix_versions": v.get("fix_versions", [])}
-                           for d in dependencies for v in d["vulns"]]
-        if proc.returncode == 1 and not vulnerabilities:
-            raise ValueError("Scanner returned an error without vulnerability results")
-        skipped = sum(1 for d in dependencies if d.get("skip_reason"))
-        return {"status": "FAILED" if vulnerabilities else "INCOMPLETE" if skipped else "PASSED",
-                "engine": "pip-audit", "scope": "Installed local Python environment", "skipped": skipped,
-                "vulnerabilities": vulnerabilities}
-    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
-        return {"status": "ERROR", "engine": "pip-audit", "reason": "Audit failed, timed out, or returned invalid output"}
+            raise ValueError("Invalid pip-audit report")
+        skipped = 0
+        vulnerabilities = []
+        for dependency in dependencies:
+            if not isinstance(dependency, dict) or not isinstance(dependency.get("name"), str):
+                raise ValueError("Invalid dependency entry")
+            if dependency.get("skip_reason"):
+                skipped += 1
+                continue
+            if not isinstance(dependency.get("version"), str) or not isinstance(dependency.get("vulns"), list):
+                raise ValueError("Incomplete dependency entry")
+            for advisory in dependency["vulns"]:
+                if not isinstance(advisory, dict) or not _rule_id(advisory.get("id")):
+                    raise ValueError("Invalid advisory entry")
+                fixes = advisory.get("fix_versions", [])
+                if not isinstance(fixes, list) or any(not isinstance(version, str) for version in fixes):
+                    raise ValueError("Invalid fixed versions")
+                vulnerabilities.append({
+                    "package": dependency["name"], "version": dependency["version"], "id": advisory["id"],
+                    "fix_versions": fixes,
+                })
+        if bool(vulnerabilities) != (proc.returncode == 1):
+            raise ValueError("pip-audit status and report disagree")
+        scanned = len(dependencies) - skipped
+        reason = "Some installed packages could not be checked against PyPI." if skipped else (
+            "pip-audit did not report any installed packages." if not scanned else None
+        )
+        return {
+            **scan, "status": "FAILED" if vulnerabilities else "INCOMPLETE" if reason else "PASSED",
+            "packages_scanned": scanned, "skipped": skipped, "reason": reason,
+            "vulnerabilities": vulnerabilities,
+        }
+    except subprocess.TimeoutExpired:
+        return {**scan, "status": "ERROR", "reason": "The PyPI advisory check timed out."}
+    except (OSError, TypeError, ValueError):
+        return {**scan, "status": "ERROR", "reason": "pip-audit failed to return a usable PyPI advisory report."}
 
-def run_optional_scan(executable: str, args: list[str], scope: str) -> Dict[str, Any]:
-    binary = shutil.which(executable)
+
+def _gitleaks_findings(report: Any) -> list[dict[str, Any]]:
+    if report is None:  # Gitleaks can encode an empty findings slice as JSON null.
+        return []
+    if not isinstance(report, list):
+        raise ValueError("Invalid Gitleaks report")
+    return [
+        _finding(
+            rule=item["RuleID"], title="Potential secret exposure", severity="HIGH",
+            path=item["File"], line=item["StartLine"], scope=BACKEND_SOURCE,
+        )
+        for item in report
+    ]
+
+
+def _trivy_findings(report: Any) -> list[dict[str, Any]]:
+    if not isinstance(report, dict) or not isinstance(report.get("SchemaVersion"), int):
+        raise ValueError("Invalid Trivy report")
+    results = report.get("Results", [])
+    if not isinstance(results, list):
+        raise ValueError("Invalid Trivy results")
+    return [
+        _finding(
+            rule=item.get("AVDID") or item["ID"], title=item.get("Title"), severity=item["Severity"],
+            path=target["Target"], line=(item.get("CauseMetadata") or {}).get("StartLine"), scope=BACKEND_DIR,
+        )
+        for target in results for item in target.get("Misconfigurations", []) if item.get("Status") == "FAIL"
+    ]
+
+
+def run_optional_scan(
+    executable: str, args: list[str], scope: str,
+    parse_findings: Callable[[Any], list[dict[str, Any]]] | None = None,
+) -> Dict[str, Any]:
+    binary = _scanner_executable(executable)
+    scan = {"engine": executable, "scope": scope}
     if not binary:
-        return {"status": "NOT RUN", "engine": executable, "scope": scope, "reason": "Scanner is not installed"}
+        return {**scan, "status": "NOT RUN", "reason": "Scanner is not installed"}
     try:
         proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=180)
-        if proc.returncode == 0:
-            return {"status": "PASSED", "engine": executable, "scope": scope}
-        if proc.returncode == 10:
-            return {"status": "FAILED", "engine": executable, "scope": scope}
-        return {"status": "ERROR", "engine": executable, "scope": scope, "reason": "Scanner failed"}
-    except (OSError, subprocess.TimeoutExpired):
-        return {"status": "ERROR", "engine": executable, "scope": scope, "reason": "Scanner failed or timed out"}
+        if proc.returncode not in (0, 10):
+            return {**scan, "status": "ERROR", "reason": "Scanner failed"}
+        status = "FAILED" if proc.returncode == 10 else "PASSED"
+        if parse_findings is None:
+            return {**scan, "status": status}
+        findings = parse_findings(json.loads(proc.stdout))
+        if bool(findings) != (proc.returncode == 10):
+            raise ValueError("Scanner status and report disagree")
+        return {**scan, "status": status, "findings": findings}
+    except subprocess.TimeoutExpired:
+        return {**scan, "status": "ERROR", "reason": "Scanner timed out"}
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return {**scan, "status": "ERROR", "reason": "Scanner failed to return a usable report"}
+
 
 def trigger_pipeline_scan(
-    developer: str = "security-agent@sentinelx.ai", 
+    developer: str = "security-agent@sentinelx.ai",
     branch: str = "main",
-    commit_sha: str = None,
-    commit_msg: str = None
+    commit_sha: str | None = None,
+    commit_msg: str | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> Dict[str, Any]:
-    """
-    Executes a DevSecOps CI/CD security gate run:
-    1. SAST (Bandit on Python source)
-    Secret detection, installed Python dependency audit, and container configuration checks.
-    """
-    sast_res = run_real_sast_scan()
-    sast_status = sast_res.get("status", "ERROR")
-    
-    source_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    backend_dir = os.path.dirname(source_dir)
-    secret_res = run_optional_scan("gitleaks", ["dir", source_dir, "--redact=100", "--exit-code", "10"], "Backend source directory")
-    dependency_res = run_dependency_scan()
-    container_res = run_optional_scan("trivy", ["config", "--severity", "HIGH,CRITICAL", "--exit-code", "10", backend_dir], "Backend container configuration, not an image scan")
-    secret_status, dependency_status, container_status = (secret_res["status"], dependency_res["status"], container_res["status"])
-    statuses = [sast_status, secret_status, dependency_status, container_status]
-    overall_status = ("FAILED" if "FAILED" in statuses else "INCOMPLETE" if any(s in ("NOT RUN", "ERROR", "INCOMPLETE") for s in statuses)
-                      else "PASSED WITH WARNINGS" if "WARNING" in statuses else "PASSED")
+    """Run local pipeline checks and persist their evidence together."""
+    checks = (
+        ("sast", run_real_sast_scan),
+        ("secrets", lambda: run_optional_scan(
+            "gitleaks", [
+                "dir", str(BACKEND_SOURCE), "--redact=100", "--exit-code", "10",
+                "--report-format", "json", "--report-path", "-",
+            ],
+            "Backend source directory", _gitleaks_findings,
+        )),
+        ("dependencies", run_dependency_scan),
+        ("container", lambda: run_optional_scan(
+            "trivy", [
+                "config", "--format", "json", "--severity", "HIGH,CRITICAL", "--exit-code", "10",
+                "--skip-dirs", str(BACKEND_DIR / "venv"), str(BACKEND_DIR),
+            ],
+            "Backend container configuration (high and critical checks)", _trivy_findings,
+        )),
+    )
+    details = {}
+    statuses = {}
+    for stage, scan in checks:
+        if on_progress is not None:
+            on_progress({"stage": stage, "completed": dict(statuses)})
+        details[stage] = scan()
+        statuses[stage] = details[stage].get("status", "ERROR")
+    overall_status = (
+        "FAILED" if "FAILED" in statuses.values()
+        else "INCOMPLETE" if any(value not in ("PASSED", "WARNING") for value in statuses.values())
+        else "PASSED WITH WARNINGS" if "WARNING" in statuses.values()
+        else "PASSED"
+    )
 
-    resolved_commit = commit_sha if commit_sha else str(uuid.uuid4())[:7]
     display_dev = f"{developer} ({commit_msg[:24]}...)" if commit_msg else developer
 
     new_run = PipelineRun(
         id=f"RUN-{str(uuid.uuid4())[:8].upper()}",
         time=datetime.now(timezone.utc),
-        commit_sha=resolved_commit,
+        commit_sha=commit_sha or "Not available",
         branch=branch,
         developer=display_dev,
         status=overall_status,
-        sast_status=sast_status,
-        secret_status=secret_status,
-        dependency_status=dependency_status,
-        container_status=container_status
+        sast_status=statuses["sast"],
+        secret_status=statuses["secrets"],
+        dependency_status=statuses["dependencies"],
+        container_status=statuses["container"],
     )
 
-    
     with Session(engine) as session:
         session.add(new_run)
-        session.add(PipelineScanDetail(run_id=new_run.id, details_json=json.dumps({
-            "sast": sast_res, "secrets": secret_res, "dependencies": dependency_res, "container": container_res
-        })))
+        session.add(PipelineScanDetail(run_id=new_run.id, details_json=json.dumps(details)))
         session.commit()
         session.refresh(new_run)
-        
+
     return {
-        "run": new_run.dict(),
-        "sast_details": sast_res,
-        "secret_details": secret_res,
-        "dependency_details": dependency_res,
-        "container_details": container_res,
+        "run": new_run.model_dump(mode="json"),
+        "sast_details": details["sast"],
+        "secret_details": details["secrets"],
+        "dependency_details": details["dependencies"],
+        "container_details": details["container"],
     }
 
 def simulate_pipeline_run():
@@ -153,7 +301,6 @@ def seed_initial_runs():
 # ==============================================================================
 # DEVSECOPS AI SECURITY AUDIT TOOL (CREWAI) INTEGRATION
 # ==============================================================================
-import re
 import threading
 from urllib.parse import urlparse
 

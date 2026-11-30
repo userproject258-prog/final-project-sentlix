@@ -79,6 +79,11 @@ def test_http_middleware_and_signed_webhook_preserve_body(database, monkeypatch)
         captured.update(kwargs)
         return {"run": {}, "sast_details": {}, "secret_details": {}, "dependency_details": {}, "container_details": {}}
     monkeypatch.setattr(main, "trigger_pipeline_scan", fake_scan)
+
+    async def run_inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(main.asyncio, "to_thread", run_inline)
     body = b'{"ref":"refs/heads/feature"}'
     signature = "sha256=" + hmac.new(b"test-secret", body, hashlib.sha256).hexdigest()
     async def run():

@@ -8,6 +8,7 @@ import {
   CircleDot,
   ClipboardList,
   Globe,
+  RefreshCw,
   Search,
   ShieldCheck,
 } from "lucide-react";
@@ -29,6 +30,7 @@ const severityStyles: Record<string, string> = {
   HIGH: "border-amber-200 bg-amber-50 text-amber-800",
   MEDIUM: "border-blue-200 bg-blue-50 text-blue-700",
   LOW: "border-slate-200 bg-slate-100 text-slate-700",
+  INFO: "border-slate-200 bg-slate-50 text-slate-600",
 };
 
 function formatTime(value: string) {
@@ -66,19 +68,22 @@ export function AuditObservations({
   loadError,
   onRetry,
   onResolve,
+  onOpenSiteLens,
   defaultOpen = false,
 }: {
   findings: AuditFinding[];
   loading: boolean;
   loadError: boolean;
-  onRetry: () => void;
+  onRetry: () => void | Promise<void>;
   onResolve: (finding: AuditFinding) => Promise<number>;
+  onOpenSiteLens?: () => void;
   defaultOpen?: boolean;
 }) {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("All");
   const [severity, setSeverity] = useState("All");
   const [page, setPage] = useState(1);
+  const [refreshing, setRefreshing] = useState(false);
   const [resolving, setResolving] = useState<string | null>(null);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string; findingId: string } | null>(null);
 
@@ -88,6 +93,15 @@ export function AuditObservations({
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
   const visibleFindings = filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+
+  async function refreshFindings() {
+    setRefreshing(true);
+    try {
+      await onRetry();
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   async function handleResolve(finding: AuditFinding) {
     setResolving(finding.id);
@@ -130,7 +144,7 @@ export function AuditObservations({
           <div className="min-w-0">
             <span className="block text-sm font-semibold text-slate-900">Recorded audit observations</span>
             <span className="mt-0.5 block text-xs text-slate-500">
-              Review verified evidence and track remediation across assessment runs
+              Review recorded evidence and track remediation across runs
             </span>
           </div>
         </div>
@@ -145,10 +159,21 @@ export function AuditObservations({
       </summary>
 
       <div className="space-y-4 border-t border-border p-5">
-        <p className="text-xs leading-relaxed text-slate-500">
-          Showing up to the 100 most recent observations across all runs. Input-test signals are candidates and require
-          manual validation.
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="max-w-xl text-xs leading-relaxed text-slate-500">
+            Showing up to 100 recent observations. SiteLens records broken links as informational evidence. Input-test
+            signals require manual validation.
+          </p>
+          <button
+            type="button"
+            onClick={() => void refreshFindings()}
+            disabled={loading || refreshing}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5${refreshing ? " animate-spin" : ""}`} />
+            {refreshing ? "Refreshing…" : "Refresh observations"}
+          </button>
+        </div>
 
         {loadError && (
           <div
@@ -157,7 +182,12 @@ export function AuditObservations({
           >
             <AlertCircle className="h-4 w-4 shrink-0" /> Could not refresh observations.{" "}
             {findings.length > 0 && "The list may be out of date."}{" "}
-            <button type="button" onClick={onRetry} className="font-semibold underline">
+            <button
+              type="button"
+              onClick={() => void refreshFindings()}
+              disabled={loading || refreshing}
+              className="font-semibold underline disabled:opacity-50"
+            >
               Retry
             </button>
           </div>
@@ -255,6 +285,7 @@ export function AuditObservations({
               <option value="HIGH">High</option>
               <option value="MEDIUM">Medium</option>
               <option value="LOW">Low</option>
+              <option value="INFO">Informational</option>
             </select>
           </label>
         </div>
@@ -265,7 +296,17 @@ export function AuditObservations({
           <div className="rounded-md border border-dashed border-border bg-slate-50/50 px-4 py-8 text-center">
             <ShieldCheck className="mx-auto h-5 w-5 text-slate-400" />
             <p className="mt-2 text-xs font-semibold text-slate-800">No observations recorded yet</p>
-            <p className="mt-1 text-xs text-slate-500">Observations from supported audit stages will appear here.</p>
+            <p className="mt-1 text-xs text-slate-500">Findings from assessments and broken links found by SiteLens appear here.</p>
+            {onOpenSiteLens && (
+              <button
+                type="button"
+                onClick={onOpenSiteLens}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50"
+              >
+                <Globe aria-hidden="true" className="h-3.5 w-3.5" />
+                Open SiteLens
+              </button>
+            )}
           </div>
         ) : filtered.length === 0 ? (
           <div className="rounded-md border border-dashed border-border px-4 py-8 text-center">
@@ -314,6 +355,7 @@ export function AuditObservations({
             </div>
             {visibleFindings.map((finding) => {
               const resolved = finding.status === "Resolved";
+              const severityKey = finding.severity.toUpperCase();
               return (
                 <article
                   key={finding.id}
@@ -331,11 +373,11 @@ export function AuditObservations({
                       <div className="flex flex-wrap gap-1.5">
                         <span
                           className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
-                            severityStyles[finding.severity.toUpperCase()] ||
+                            severityStyles[severityKey] ||
                             "border-slate-200 bg-slate-50 text-slate-700"
                           }`}
                         >
-                          {finding.severity}
+                          {severityKey === "INFO" ? "Informational" : finding.severity}
                         </span>
                         <span
                           className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${

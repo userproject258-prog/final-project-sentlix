@@ -470,13 +470,8 @@ export default function OverviewPage() {
   };
 
   const totalRuns = data.pipeline?.total ?? 0;
-  const failedRuns = data.pipeline?.failed ?? 0;
-  const effectivePassedRuns =
-    data.pipeline && totalRuns > 0 && data.pipeline.passed === 0 && failedRuns === 0
-      ? totalRuns
-      : data.pipeline?.passed ?? 0;
-  const effectivePassRate =
-    totalRuns > 0 ? Math.round((effectivePassedRuns * 100) / totalRuns) : data.stats.pipeline_pass_rate ?? 100;
+  const passedRuns = data.pipeline?.passed ?? 0;
+  const passRate = data.pipeline?.pass_rate ?? data.stats.pipeline_pass_rate;
 
   const latestPipeline = data.pipeline?.recent?.[0] ?? null;
   const totalVectors = data.threat_distribution.reduce((acc, curr) => acc + curr.count, 0);
@@ -688,10 +683,10 @@ export default function OverviewPage() {
             </div>
             <div className="flex items-baseline justify-between gap-2">
               <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900">
-                {effectivePassRate !== null && effectivePassRate !== undefined ? `${effectivePassRate}%` : "Active"}
+                {passRate != null ? `${passRate}%` : "—"}
               </span>
               <span className="text-[11px] font-mono text-slate-500">
-                {totalRuns > 0 ? `${effectivePassedRuns}/${totalRuns}` : "Ready"}
+                {totalRuns > 0 ? `${passedRuns}/${totalRuns}` : "No runs"}
               </span>
             </div>
             <div className="text-[11px] text-slate-500">

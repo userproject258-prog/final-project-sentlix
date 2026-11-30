@@ -1,6 +1,11 @@
+FROM ghcr.io/gitleaks/gitleaks:v8.30.1 AS gitleaks
+FROM ghcr.io/aquasecurity/trivy:0.76.2 AS trivy
 FROM python:3.11-slim
 
 WORKDIR /app
+
+COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
+COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 
 # Ensure pip, setuptools and wheel are updated, install requirements using pre-compiled wheels
 COPY requirements.txt .

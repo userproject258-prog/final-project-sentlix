@@ -27,7 +27,7 @@ function render(overrides = {}) {
 
 test("pipeline cards show actual scan details and missing information accurately", () => {
   const html = render();
-  for (const value of ["RUN-123", "INCOMPLETE", "NOT RUN", "Scanner is not installed", "42 lines scanned", "CVE-2025-0001", "Fix versions: 1.1", "Detailed scanner results are unavailable", "not a built image", "Download run JSON"]) assert.ok(html.includes(value), value);
+  for (const value of ["RUN-123", "INCOMPLETE", "NOT RUN", "Scanner is not installed", "42 lines scanned", "CVE-2025-0001", "Fix versions: 1.1", "Detailed scanner results are unavailable", "Backend container configuration files", "Download run JSON"]) assert.ok(html.includes(value), value);
 });
 
 test("search and status filters combine across run metadata and check statuses", () => {
@@ -47,4 +47,36 @@ test("loading, missing data, errors, and background progress are distinct", () =
   assert.match(running, /disabled=""[^>]*>.*Running checks/);
   assert.match(render({ manualStatus: { status: "failed", run_id: null, error: "Checks failed" } }), /Checks failed/);
   assert.match(render({ manualStatusError: true }), /Could not check whether a manual scan is running/);
+});
+
+test("pipeline progress displays actual stage results and queued work", () => {
+  const html = render({ manualStatus: {
+    status: "running", run_id: null, error: null,
+    progress: { stage: "dependencies", completed: { sast: "WARNING", secrets: "NOT RUN" } },
+  } });
+  assert.match(html, /Running dependency audit/);
+  assert.match(html, /Static analysis[^]*WARNING/);
+  assert.match(html, /Secret scanning[^]*NOT RUN/);
+  assert.match(html, /Container configuration[^]*PENDING/);
+});
+
+test("saved scanner evidence shows rule and location as plain text and paginates large results", () => {
+  const sast = {
+    ...runs[0].details.sast,
+    findings: Array.from({ length: 9 }, (_, index) => ({
+      rule_id: `B${100 + index}`, title: `<strong>Check ${index}</strong>`, severity: "HIGH", confidence: "MEDIUM",
+      path: `app/module-${index}.py`, line: 15 + index,
+    })),
+  };
+  const dependencies = { ...runs[0].details.dependencies, packages_scanned: 12, skipped: 1 };
+  const html = render({ runs: [{ ...runs[0], details: { ...runs[0].details, sast, dependencies } }] });
+  assert.match(html, /Scanner findings \(9\)/);
+  assert.match(html, /&lt;strong&gt;Check 0&lt;\/strong&gt;/);
+  assert.doesNotMatch(html, /<strong>Check 0<\/strong>/);
+  assert.match(html, /app\/module-0\.py:15/);
+  assert.match(html, /Rule B100/);
+  assert.match(html, /12 packages checked/);
+  assert.match(html, /1 dependency skipped/);
+  assert.match(html, /Next page of scanner findings/);
+  assert.doesNotMatch(html, /app\/module-8\.py:23/);
 });

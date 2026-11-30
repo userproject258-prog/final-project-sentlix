@@ -8,6 +8,7 @@ import contextlib
 import json
 import asyncio
 from typing import List
+from urllib.parse import urlsplit
 
 class ConnectionManager:
     def __init__(self):
@@ -428,14 +429,7 @@ async def get_overview(session: Session = Depends(get_session)):
     # ---------------- CI/CD pipeline ----------------
     runs = session.exec(select(PipelineRun).order_by(PipelineRun.time.desc()).limit(20)).all()
     def _is_run_passed(r: PipelineRun) -> bool:
-        st = (r.status or "").upper()
-        if st in {"PASSED", "PASSED WITH WARNINGS", "SUCCESS", "PASS"}:
-            return True
-        if st == "INCOMPLETE" and (r.sast_status or "").upper() in {"PASSED", "WARNING"}:
-            sub = [(r.sast_status or "").upper(), (r.secret_status or "").upper(),
-                   (r.dependency_status or "").upper(), (r.container_status or "").upper()]
-            return "FAILED" not in sub
-        return False
+        return (r.status or "").upper() in {"PASSED", "PASSED WITH WARNINGS", "SUCCESS", "PASS"}
 
     passed_runs = sum(1 for r in runs if _is_run_passed(r))
     pipeline_summary = {
@@ -1306,7 +1300,9 @@ def calculate_recorded_risk(session: Session) -> dict:
     for finding in findings:
         assets[finding.resource] = min(100, assets.get(finding.resource, 0) + _severity_weight(finding.severity))
     for finding in unique_audit.values():
-        assets[finding.target] = min(100, assets.get(finding.target, 0) + _severity_weight(finding.severity))
+        weight = _severity_weight(finding.severity)
+        if weight:
+            assets[finding.target] = min(100, assets.get(finding.target, 0) + weight)
     return {"overall_risk": min(100, threat_risk + cloud_risk + audit_risk),
             "breakdown": {"threat_risk": threat_risk, "cloud_risk": cloud_risk,
                           "audit_risk": audit_risk, "iam_risk": 0, "infra_risk": 0},
@@ -1357,44 +1353,47 @@ async def get_health():
 
 @app.get("/api/devsecops/runs")
 async def get_pipeline_runs(session: Session = Depends(get_session)):
-    runs = session.exec(select(PipelineRun).order_by(PipelineRun.time.desc())).all()
-    return {
-        "runs": [
-            {
-                "id": r.id,
-                "time": r.time,
-                "commit_sha": r.commit_sha,
-                "branch": r.branch,
-                "developer": r.developer,
-                "status": r.status,
-                "sast_status": r.sast_status,
-                "secret_status": r.secret_status,
-                "dependency_status": r.dependency_status,
-                "container_status": r.container_status,
-                "details": json.loads(detail.details_json) if (detail := session.get(PipelineScanDetail, r.id)) else None
-            }
-            for r in runs
-        ]
-    }
+    rows = session.exec(
+        select(PipelineRun, PipelineScanDetail)
+        .outerjoin(PipelineScanDetail, PipelineScanDetail.run_id == PipelineRun.id)
+        .order_by(PipelineRun.time.desc())
+    )
+    runs = []
+    for run, detail in rows:
+        details = None
+        if detail is not None:
+            try:
+                payload = json.loads(detail.details_json)
+                if isinstance(payload, dict):
+                    details = payload
+            except json.JSONDecodeError:
+                pass
+        runs.append({**run.model_dump(), "details": details})
+    return {"runs": runs}
 
 from fastapi import Request
 from app.devsecops.service import trigger_pipeline_scan
 
-_manual_pipeline_status = {"status": "idle", "run_id": None, "error": None}
+_manual_pipeline_status = {"status": "idle", "run_id": None, "error": None, "progress": None}
 _manual_pipeline_task = None
 
 async def _run_manual_pipeline_checks(developer: str):
+    loop = asyncio.get_running_loop()
+
+    def report_progress(progress):
+        loop.call_soon_threadsafe(_manual_pipeline_status.update, {"progress": progress})
+
     try:
         result = await asyncio.to_thread(
             trigger_pipeline_scan, developer=developer,
-            branch="Not specified", commit_sha="Not available",
+            branch="Not specified", commit_sha="Not available", on_progress=report_progress,
         )
     except Exception:
         import logging
         logging.getLogger(__name__).exception("Manual pipeline checks failed")
-        _manual_pipeline_status.update(status="failed", run_id=None, error="Pipeline checks could not be completed. Review the backend logs and try again.")
+        _manual_pipeline_status.update(status="failed", run_id=None, progress=None, error="Pipeline checks could not be completed. Review the backend logs and try again.")
         return
-    _manual_pipeline_status.update(status="complete", run_id=result["run"]["id"], error=None)
+    _manual_pipeline_status.update(status="complete", run_id=result["run"]["id"], error=None, progress=None)
     await ws_manager.broadcast({"type": "NEW_PIPELINE_RUN", "run": result["run"]})
 
 @app.get("/api/devsecops/runs/manual/status")
@@ -1407,14 +1406,18 @@ async def run_manual_pipeline_checks(request: Request):
     global _manual_pipeline_task
     if _manual_pipeline_status["status"] == "running":
         raise HTTPException(status_code=409, detail="Pipeline checks are already running.")
-    _manual_pipeline_status.update(status="running", run_id=None, error=None)
+    _manual_pipeline_status.update(status="running", run_id=None, error=None, progress=None)
     _manual_pipeline_task = asyncio.create_task(_run_manual_pipeline_checks(getattr(request.state, "audit_user", "Authenticated user")))
     return dict(_manual_pipeline_status)
 
 @app.post("/api/devsecops/webhook")
 async def trigger_pipeline_webhook(request: Request):
+    event = request.headers.get("X-GitHub-Event")
+    if event and event != "push":
+        return {"status": "ignored"}
+
     developer = "security-ci@sentinelx.ai"
-    branch = "main"
+    branch = "Not specified"
     commit_sha = None
     commit_msg = None
 
@@ -1440,7 +1443,8 @@ async def trigger_pipeline_webhook(request: Request):
         # Fallback for empty trigger button
         pass
 
-    result = trigger_pipeline_scan(
+    result = await asyncio.to_thread(
+        trigger_pipeline_scan,
         developer=developer, 
         branch=branch,
         commit_sha=commit_sha,
@@ -1476,6 +1480,7 @@ from app.devsecops.site_lens import (
     crawl_site,
 )
 from app.devsecops.service import (
+    _save_audit_findings,
     start_audit_run,
     next_guided_stage,
     run_all_remaining,
@@ -1500,10 +1505,28 @@ class SiteLensContinueRequest(BaseModel):
     batch: int = Field(ge=1)
 
 
+def _record_site_lens_observations(inventory: SiteInventory) -> None:
+    target = urlsplit(inventory.target)
+    origin = f"{target.scheme}://{target.netloc}"
+    findings = [
+        {
+            "target": origin + page.path,
+            "title": f"Broken internal link at {page.path}",
+            "severity": "INFO",
+            "evidence": f"SiteLens received HTTP {page.status} while following a link or redirect from {origin}{page.found_on}.",
+            "recommendation": "Update the referring link or redirect, or restore the destination. Recheck the URL after the change.",
+        }
+        for page in inventory.pages
+        if page.found_on is not None and page.status in (404, 410)
+    ]
+    if findings:
+        _save_audit_findings(f"SITELENS-{inventory.crawl_id}", findings)
+
+
 @app.post("/api/devsecops/site-lens")
 def devsecops_site_lens(req: SiteLensRequest, request: Request) -> SiteInventory:
     try:
-        return crawl_site(req.url, owner_id=request.state.user_id)
+        return crawl_site(req.url, owner_id=request.state.user_id, on_batch=_record_site_lens_observations)
     except SiteLensTargetError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SiteLensCrawlConflictError as exc:
@@ -1513,7 +1536,7 @@ def devsecops_site_lens(req: SiteLensRequest, request: Request) -> SiteInventory
 @app.post("/api/devsecops/site-lens/{crawl_id}/continue")
 def devsecops_continue_site_lens(crawl_id: str, req: SiteLensContinueRequest, request: Request) -> SiteInventory:
     try:
-        return continue_site_crawl(request.state.user_id, crawl_id, req.batch)
+        return continue_site_crawl(request.state.user_id, crawl_id, req.batch, on_batch=_record_site_lens_observations)
     except SiteLensTargetError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SiteLensCrawlMissingError as exc:

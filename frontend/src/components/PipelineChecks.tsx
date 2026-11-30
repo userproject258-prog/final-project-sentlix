@@ -25,6 +25,15 @@ interface Vulnerability {
   fix_versions: string[] | null;
 }
 
+interface ScannerFinding {
+  rule_id: string | null;
+  title: string | null;
+  severity: string | null;
+  confidence: string | null;
+  path: string | null;
+  line: number | null;
+}
+
 interface ScanDetails {
   status?: string;
   engine?: string;
@@ -35,9 +44,22 @@ interface ScanDetails {
   medium_issues?: number;
   low_issues?: number;
   loc_scanned?: number;
+  files_scanned?: number;
+  files_skipped?: number;
+  packages_scanned?: number;
   skipped?: number;
+  findings?: ScannerFinding[];
   vulnerabilities?: Vulnerability[];
 }
+
+const stageLabels = {
+  sast: "Static analysis",
+  secrets: "Secret scanning",
+  dependencies: "Dependency audit",
+  container: "Container configuration",
+} as const;
+
+type ScanStage = keyof typeof stageLabels;
 
 export interface PipelineRun {
   id: string;
@@ -57,6 +79,7 @@ export interface ManualPipelineStatus {
   status: "idle" | "running" | "complete" | "failed";
   run_id: string | null;
   error: string | null;
+  progress?: { stage: ScanStage; completed: Partial<Record<ScanStage, string>> } | null;
 }
 
 const statusStyle: Record<string, string> = {
@@ -67,6 +90,7 @@ const statusStyle: Record<string, string> = {
   INCOMPLETE: "border-amber-200 bg-amber-50 text-amber-800",
   ERROR: "border-red-200 bg-red-50 text-red-700",
   "NOT RUN": "border-slate-200 bg-slate-100 text-slate-600",
+  RUNNING: "border-blue-200 bg-blue-50 text-blue-800",
 };
 
 function Status({ value }: { value: string }) {
@@ -119,6 +143,76 @@ function downloadRun(run: PipelineRun) {
   URL.revokeObjectURL(url);
 }
 
+const EVIDENCE_PAGE_SIZE = 8;
+
+function ScanEvidence<T>({ title, entries, renderEntry }: {
+  title: string;
+  entries: T[];
+  renderEntry: (entry: T) => React.ReactNode;
+}) {
+  const [page, setPage] = useState(0);
+  const lastPage = Math.ceil(entries.length / EVIDENCE_PAGE_SIZE) - 1;
+  const currentPage = Math.min(page, lastPage);
+  const start = currentPage * EVIDENCE_PAGE_SIZE;
+  const end = Math.min(start + EVIDENCE_PAGE_SIZE, entries.length);
+
+  return (
+    <details className="mt-3 border-t border-border pt-2.5">
+      <summary className="cursor-pointer text-xs font-semibold text-blue-700">
+        {title} ({entries.length})
+      </summary>
+      <ul className="mt-2 divide-y divide-slate-100">
+        {entries.slice(start, end).map((entry, index) => (
+          <li key={start + index} className="space-y-1 break-words py-2 text-xs text-slate-600">
+            {renderEntry(entry)}
+          </li>
+        ))}
+      </ul>
+      {lastPage > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2 text-xs text-slate-600">
+          <span>{start + 1}–{end} of {entries.length}</span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              aria-label={`Previous page of ${title.toLowerCase()}`}
+              onClick={() => setPage(currentPage - 1)}
+              disabled={currentPage === 0}
+              className="rounded-md border border-border px-2 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              aria-label={`Next page of ${title.toLowerCase()}`}
+              onClick={() => setPage(currentPage + 1)}
+              disabled={currentPage >= lastPage}
+              className="rounded-md border border-border px-2 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
+    </details>
+  );
+}
+
+function ScanProgress({ progress }: { progress: NonNullable<ManualPipelineStatus["progress"]> }) {
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-slate-50/70 p-3">
+      <p role="status" className="text-xs font-semibold text-slate-800">Running {stageLabels[progress.stage].toLowerCase()}</p>
+      <ol aria-label="Pipeline check progress" className="grid gap-2 text-xs text-slate-600 sm:grid-cols-2 lg:grid-cols-4">
+        {(Object.keys(stageLabels) as ScanStage[]).map((stage) => (
+          <li key={stage} aria-current={stage === progress.stage ? "step" : undefined} className="space-y-1.5">
+            <p className="font-medium text-slate-800">{stageLabels[stage]}</p>
+            <Status value={progress.completed[stage] ?? (stage === progress.stage ? "RUNNING" : "PENDING")} />
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 function CheckCard({
   title,
   icon,
@@ -133,7 +227,7 @@ function CheckCard({
   fallbackScope: string;
 }) {
   return (
-    <div className="rounded-md border border-border hover:border-violet-300/90 bg-white p-3.5 hover:shadow-sm hover:shadow-violet-500/10 transition-all duration-200">
+    <div className="min-w-0 rounded-md border border-border hover:border-violet-300/90 bg-white p-3.5 hover:shadow-sm hover:shadow-violet-500/10 transition-all duration-200">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
           {icon}
@@ -144,7 +238,9 @@ function CheckCard({
       <p className="mt-2 text-xs leading-relaxed text-slate-500">{details?.scope || fallbackScope}</p>
       {details?.engine && <p className="mt-1 text-[11px] font-mono text-slate-500">Scanner: {details.engine}</p>}
       {(details?.reason || details?.error) && (
-        <p className="mt-2 break-words text-xs text-red-700">{details.reason || details.error}</p>
+        <p className={`mt-2 break-words text-xs ${status === "ERROR" ? "text-red-700" : "text-slate-600"}`}>
+          {details.reason || details.error}
+        </p>
       )}
       {typeof details?.loc_scanned === "number" && (
         <p className="mt-2 text-xs font-mono text-slate-600 tabular-nums">
@@ -152,8 +248,49 @@ function CheckCard({
           {details.medium_issues ?? 0} medium · {details.low_issues ?? 0} low
         </p>
       )}
+      {typeof details?.files_scanned === "number" && (
+        <p className="text-xs text-slate-600">
+          {details.files_scanned} files checked{details.files_skipped ? ` · ${details.files_skipped} skipped` : ""}
+        </p>
+      )}
+      {typeof details?.packages_scanned === "number" && (
+        <p className="mt-2 text-xs text-slate-600">{details.packages_scanned.toLocaleString()} packages checked</p>
+      )}
       {typeof details?.skipped === "number" && details.skipped > 0 && (
-        <p className="mt-2 text-xs text-amber-800">{details.skipped} dependencies skipped by the scanner.</p>
+        <p className="mt-2 text-xs text-amber-800">
+          {details.skipped} {details.skipped === 1 ? "dependency" : "dependencies"} skipped by the scanner.
+        </p>
+      )}
+      {!!details?.findings?.length && (
+        <ScanEvidence title="Scanner findings" entries={details.findings} renderEntry={(finding) => (
+          <>
+            <p className="font-medium text-slate-900">{finding.title || finding.rule_id || "Scanner finding"}</p>
+            {finding.path && (
+              <p className="break-all font-mono text-slate-800">
+                {finding.path}{finding.line ? `:${finding.line}` : ""}
+              </p>
+            )}
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              {finding.rule_id && <span>Rule {finding.rule_id}</span>}
+              {finding.severity && <span>Severity {finding.severity}</span>}
+              {finding.confidence && <span>Confidence {finding.confidence}</span>}
+            </div>
+          </>
+        )} />
+      )}
+      {details?.findings?.length === 0 && status === "PASSED" && (
+        <p className="mt-2 text-xs text-slate-600">No findings reported.</p>
+      )}
+      {!!details?.vulnerabilities?.length && (
+        <ScanEvidence title="Dependency vulnerabilities" entries={details.vulnerabilities} renderEntry={(vulnerability) => (
+          <>
+            <p className="font-mono font-medium text-slate-800">
+              {vulnerability.package || "Unknown package"} {vulnerability.version || ""} ·{" "}
+              {vulnerability.id || "Unknown advisory"}
+            </p>
+            <p>Fix versions: {vulnerability.fix_versions?.join(", ") || "not listed"}</p>
+          </>
+        )} />
       )}
     </div>
   );
@@ -200,13 +337,16 @@ export function PipelineChecks({
   const incomplete = runs.filter((run) => run.status === "INCOMPLETE").length;
   const passed = runs.filter((run) => run.status === "PASSED" || run.status === "PASSED WITH WARNINGS").length;
   const running = starting || manualStatus?.status === "running";
+  const completedRun = runs.find((run) => run.id === manualStatus?.run_id);
 
   async function runChecks() {
     setStarting(true);
     setMessage(null);
     try {
       await onRun();
-      setMessage(null);
+      setSearch("");
+      setStatus("All");
+      setPage(1);
     } catch (err) {
       setMessage({
         type: "error",
@@ -254,8 +394,8 @@ export function PipelineChecks({
       <div className="space-y-4 border-t border-border p-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="max-w-2xl text-xs leading-relaxed text-slate-500">
-            Checks run against this backend environment, not the audit target URL. Container checks inspect
-            configuration, not a built image. Missing scanners are shown as not run.
+            Checks scan the backend source, installed Python packages, and container configuration.
+            Missing scanners are marked Not run.
           </p>
           <div className="flex shrink-0 gap-2">
             <button
@@ -277,20 +417,23 @@ export function PipelineChecks({
           </div>
         </div>
 
-        {running && (
+        {running && (manualStatus?.status === "running" && manualStatus.progress ? (
+          <ScanProgress progress={manualStatus.progress} />
+        ) : (
           <p role="status" className="text-xs text-slate-600">
-            Running installed scanners. This may take several minutes; you can return to this page to check progress.
+            Running installed scanners. This may take several minutes.
           </p>
-        )}
+        ))}
         {manualStatusError && (
           <p role="alert" className="text-xs text-amber-800">
             Could not check whether a manual scan is running. Refresh before starting another run.
           </p>
         )}
         {!running && !manualStatusError && manualStatus?.status === "complete" && (
-          <p role="status" className="flex items-center gap-1.5 text-xs text-emerald-700">
+          <p role="status" className="flex flex-wrap items-center gap-1.5 text-xs text-slate-700">
             <CheckCircle2 className="h-4 w-4" />
-            Manual checks completed: <span className="font-mono">{manualStatus.run_id}</span>.
+            Run recorded <span className="font-mono">{manualStatus.run_id}</span>
+            {completedRun && <Status value={completedRun.status} />}
           </p>
         )}
         {!running && !manualStatusError && manualStatus?.status === "failed" && (
@@ -465,7 +608,7 @@ export function PipelineChecks({
                       {run.branch || "Not specified"}
                     </span>
                     <span>
-                      Commit: <span className="font-mono text-slate-800">{run.commit_sha || "Not available"}</span>
+                      Trigger commit <span className="font-mono text-slate-800">{run.commit_sha || "Not available"}</span>
                     </span>
                     <span className="break-all">By: {run.developer || "Unknown"}</span>
                   </div>
@@ -488,7 +631,7 @@ export function PipelineChecks({
                     ))}
                   </div>
                 </div>
-                <details className="group/run border-t border-border bg-slate-50/50">
+                <details open={completedRun?.id === run.id || undefined} className="group/run border-t border-border bg-slate-50/50">
                   <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-2.5 text-xs font-medium text-blue-600 hover:text-blue-700 marker:content-none [&::-webkit-details-marker]:hidden">
                     View check details
                     <ChevronDown className="h-3.5 w-3.5 transition-transform group-open/run:rotate-180" />
@@ -526,32 +669,9 @@ export function PipelineChecks({
                         icon={<Container className="h-3.5 w-3.5 text-slate-600" />}
                         status={run.container_status}
                         details={run.details?.container}
-                        fallbackScope="Backend container configuration, not an image scan"
+                        fallbackScope="Backend container configuration files"
                       />
                     </div>
-                    {(run.details?.dependencies?.vulnerabilities?.length ?? 0) > 0 && (
-                      <div className="rounded-md border border-red-200 bg-white p-3.5">
-                        <h4 className="text-xs font-semibold text-red-800">
-                          Dependency vulnerabilities ({run.details?.dependencies?.vulnerabilities?.length})
-                        </h4>
-                        <div className="mt-2 divide-y divide-slate-100">
-                          {run.details?.dependencies?.vulnerabilities?.map((vulnerability, index) => (
-                            <div
-                              key={`${vulnerability.id}-${vulnerability.package}-${index}`}
-                              className="flex flex-wrap justify-between gap-1 py-2 text-xs"
-                            >
-                              <span className="break-words font-mono font-medium text-slate-800">
-                                {vulnerability.package || "Unknown package"} {vulnerability.version || ""} ·{" "}
-                                {vulnerability.id || "Unknown advisory"}
-                              </span>
-                              <span className="text-slate-500">
-                                Fix versions: {vulnerability.fix_versions?.join(", ") || "not listed"}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
                     <button
                       type="button"
                       onClick={() => downloadRun(run)}

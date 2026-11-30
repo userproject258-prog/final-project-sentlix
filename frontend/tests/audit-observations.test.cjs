@@ -45,8 +45,26 @@ test("search and filters work together across targets, evidence, recommendations
 test("loading, empty and failed states are distinct", () => {
   assert.match(render({ findings: [], loading: true }), /Loading observations/);
   assert.match(render({ findings: [] }), /No observations recorded yet/);
+  assert.match(render({ findings: [], onOpenSiteLens() {} }), /Open SiteLens/);
+  assert.match(render(), /Refresh observations/);
   const error = render({ findings: [], loadError: true });
   assert.match(error, /Could not refresh observations/);
   assert.doesNotMatch(error, /No observations recorded yet/);
   assert.match(render({ loadError: true }), /The list may be out of date/);
+});
+
+test("recorded broken links display and filter as informational evidence", () => {
+  const finding = {
+    ...findings[0],
+    title: "Broken internal link at /guide",
+    target: "https://example.test/guide",
+    severity: "INFO",
+    evidence: "The homepage linked to /guide, which returned HTTP 404.",
+    recommendation: "Update the homepage link or restore the guide.",
+  };
+  const html = render({ findings: [finding] });
+  assert.match(html, /Broken internal link at \/guide/);
+  assert.match(html, /Informational<\/span>/);
+  assert.match(html, /returned HTTP 404/);
+  assert.deepEqual(filterAuditFindings([finding], "", "All", "INFO"), [finding]);
 });

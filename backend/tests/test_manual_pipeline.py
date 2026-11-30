@@ -7,6 +7,7 @@ from sqlmodel import Session, SQLModel, create_engine
 import app.main as main
 from app.database import get_session
 from app.devsecops import service
+from app.models.core import User
 
 
 async def run_in_test_thread(fn, *args, **kwargs):
@@ -31,23 +32,25 @@ def test_manual_pipeline_runs_in_background_and_records_real_metadata(monkeypatc
     monkeypatch.setattr(main.asyncio, "to_thread", run_in_test_thread)
     monkeypatch.setattr(main, "engine", engine)
     monkeypatch.setattr(service, "engine", engine)
-    main._manual_pipeline_status.update(status="idle", run_id=None, error=None)
+    main._manual_pipeline_status.update(status="idle", run_id=None, error=None, progress=None)
     with Session(engine) as session:
-        token = asyncio.run(main.register(main.RegisterRequest(name="Analyst", email="analyst@example.test", password="password"), session))["token"]
+        user = User(name="Analyst", email="analyst@example.test", hashed_password="unused")
+        session.add(user)
+        session.commit()
+        token = main.create_auth_session(session, user.id)
 
     monkeypatch.setattr(service, "run_real_sast_scan", lambda: {"status": "PASSED", "engine": "Bandit", "loc_scanned": 42})
     monkeypatch.setattr(service, "run_dependency_scan", lambda: {"status": "NOT RUN", "engine": "pip-audit", "reason": "Scanner is not installed"})
-    monkeypatch.setattr(service, "run_optional_scan", lambda executable, *args: {"status": "NOT RUN", "engine": executable, "reason": "Scanner is not installed"})
     started, release = threading.Event(), threading.Event()
-    original = service.trigger_pipeline_scan
 
-    def delayed_scan(**kwargs):
-        started.set()
-        if not release.wait(5):
-            raise RuntimeError("Test timed out")
-        return original(**kwargs)
+    def optional_scan(executable, *args):
+        if executable == "gitleaks":
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("Test timed out")
+        return {"status": "NOT RUN", "engine": executable, "reason": "Scanner is not installed"}
 
-    monkeypatch.setattr(main, "trigger_pipeline_scan", delayed_scan)
+    monkeypatch.setattr(service, "run_optional_scan", optional_scan)
 
     async def get_test_session():
         with Session(engine) as session:
@@ -66,7 +69,9 @@ def test_manual_pipeline_runs_in_background_and_records_real_metadata(monkeypatc
                     break
                 await asyncio.sleep(0.01)
             assert started.is_set()
-            assert (await client.get("/api/devsecops/runs/manual/status", headers=headers)).json()["status"] == "running"
+            running = (await client.get("/api/devsecops/runs/manual/status", headers=headers)).json()
+            assert running["status"] == "running"
+            assert running["progress"] == {"stage": "secrets", "completed": {"sast": "PASSED"}}
             assert (await client.post("/api/devsecops/runs/manual", headers=headers)).status_code == 409
             release.set()
             for _ in range(300):
@@ -88,12 +93,15 @@ def test_manual_pipeline_runs_in_background_and_records_real_metadata(monkeypatc
     finally:
         release.set()
         main.app.dependency_overrides.clear()
-        main._manual_pipeline_status.update(status="idle", run_id=None, error=None)
+        main._manual_pipeline_status.update(status="idle", run_id=None, error=None, progress=None)
         engine.dispose()
 
 
 def test_manual_pipeline_failure_is_visible(monkeypatch):
-    monkeypatch.setattr(main.asyncio, "to_thread", run_in_test_thread)
+    async def run_inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(main.asyncio, "to_thread", run_inline)
     def fail(**kwargs):
         raise RuntimeError("private scanner details")
     monkeypatch.setattr(main, "trigger_pipeline_scan", fail)
