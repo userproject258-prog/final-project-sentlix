@@ -4,11 +4,14 @@ import ipaddress
 import re
 import socket
 from collections import deque
+from dataclasses import dataclass
 from email.message import Message
 from fnmatch import translate
 from html.parser import HTMLParser
-from time import monotonic
+from threading import Lock
+from time import monotonic, sleep
 from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
+from uuid import uuid4
 
 from pydantic import BaseModel
 from requests.certs import where as ca_bundle
@@ -17,12 +20,13 @@ from urllib3.exceptions import HTTPError
 
 
 USER_AGENT = "SiteLens"
-MAX_PAGES = 12
-MAX_DEPTH = 2
+BATCH_PAGES = 24
+BATCH_SECONDS = 20
+MIN_REQUEST_INTERVAL = 0.5
+CRAWL_IDLE_SECONDS = 30 * 60
 MAX_BODY_BYTES = 256 * 1024
 MAX_ROBOTS_BYTES = 512 * 1024
 MAX_URL_LENGTH = 2048
-CRAWL_SECONDS = 20
 REQUEST_SECONDS = 4
 REDIRECTS = {301, 302, 303, 307, 308}
 RobotRule = tuple[int, bool, re.Pattern[str]]
@@ -32,13 +36,25 @@ class SiteLensTargetError(ValueError):
     pass
 
 
+class SiteLensCrawlMissingError(LookupError):
+    pass
+
+
+class SiteLensCrawlConflictError(ValueError):
+    pass
+
+
 class SitePage(BaseModel):
     path: str
     status: int | None = None
     title: str | None = None
+    description: str | None = None
+    heading: str | None = None
+    content_type: str | None = None
     language: str | None = None
     canonical: str | None = None
     depth: int
+    found_on: str | None = None
     links: int = 0
     redirect: str | None = None
     note: str | None = None
@@ -46,10 +62,22 @@ class SitePage(BaseModel):
 
 class SiteInventory(BaseModel):
     target: str
+    crawl_id: str
     pages: list[SitePage]
+    next_batch: int | None = None
+    pending_pages: int = 0
     skipped_by_robots: int = 0
     limit_reached: bool = False
     notice: str | None = None
+
+
+@dataclass(frozen=True)
+class _PageResponse:
+    status: int
+    location: str | None
+    content_type: str | None
+    body: str | None = None
+    note: str | None = None
 
 
 def _normalize_url(url: str) -> SplitResult:
@@ -124,7 +152,11 @@ class _NavigationParser(HTMLParser):
         self.base = None
         self.links: list[str] = []
         self.title: list[str] = []
+        self.heading: list[str] = []
+        self.description = None
         self._in_title = False
+        self._in_heading = False
+        self._first_heading_seen = False
         self.nofollow = False
 
     def handle_starttag(self, tag, attrs):
@@ -135,28 +167,40 @@ class _NavigationParser(HTMLParser):
             self.language = (attributes.get("lang") or "").strip()[:40] or None
         elif tag == "title" and not self.title:
             self._in_title = True
+        elif tag == "h1" and not self._first_heading_seen:
+            self._in_heading = True
+            self._first_heading_seen = True
         elif tag == "base" and href and self.base is None:
             self.base = href
         elif tag == "link" and href and "canonical" in relations and self.canonical is None:
             self.canonical = href
         elif tag in ("a", "area") and href and "nofollow" not in relations:
             self.links.append(href)
-        elif tag == "meta" and (attributes.get("name") or "").lower() in ("robots", USER_AGENT.lower()):
-            directives = re.split(r"[\s,]+", (attributes.get("content") or "").lower())
-            self.nofollow |= "nofollow" in directives or "none" in directives
+        elif tag == "meta":
+            name = (attributes.get("name") or "").lower()
+            content = attributes.get("content") or ""
+            if name == "description" and self.description is None:
+                self.description = " ".join(content.split())[:400] or None
+            elif name in ("robots", USER_AGENT.lower()):
+                directives = re.split(r"[\s,]+", content.lower())
+                self.nofollow |= "nofollow" in directives or "none" in directives
 
     def handle_endtag(self, tag):
         if tag == "title":
             self._in_title = False
+        elif tag == "h1":
+            self._in_heading = False
 
     def handle_data(self, data):
         if self._in_title:
             self.title.append(data)
+        if self._in_heading:
+            self.heading.append(data)
 
 
 def _fetch(
     pool: HTTPConnectionPool, authority: str, path: str, deadline: float, *, robots: bool = False,
-) -> tuple[int, str | None, str | None, str | None]:
+) -> _PageResponse:
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise TimeoutError
@@ -168,11 +212,14 @@ def _fetch(
         status = response.status
         location = response.headers.get("Location")
         content = Message()
-        content["Content-Type"] = response.headers.get("Content-Type", "application/octet-stream")
-        if not 200 <= status < 300 or (not robots and content.get_content_type() not in ("text/html", "application/xhtml+xml")):
-            return status, location, None, None
+        content_type = None
+        if header := response.headers.get("Content-Type"):
+            content["Content-Type"] = header
+            content_type = content.get_content_type()
+        if not 200 <= status < 300 or (not robots and content_type not in ("text/html", "application/xhtml+xml")):
+            return _PageResponse(status, location, content_type)
         if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-            return status, location, None, "Response uses an unsupported encoding."
+            return _PageResponse(status, location, content_type, note="Response uses an unsupported encoding.")
         body = bytearray()
         max_bytes = MAX_ROBOTS_BYTES if robots else MAX_BODY_BYTES
         while len(body) <= max_bytes:
@@ -187,7 +234,9 @@ def _fetch(
             decoded = body[:max_bytes].decode(content.get_content_charset("utf-8"), errors="replace")
         except (LookupError, UnicodeError):
             decoded = body[:max_bytes].decode("utf-8", errors="replace")
-        return status, location, decoded, "Response exceeded the size limit." if truncated else None
+        return _PageResponse(
+            status, location, content_type, decoded, "Response exceeded the size limit." if truncated else None,
+        )
 
 
 def _robots_path(path: str) -> str:
@@ -243,102 +292,202 @@ def _robots_allows(rules: list[RobotRule], path: str) -> bool:
 def _robots_rules(pool: HTTPConnectionPool, authority: str, origin: str, deadline: float) -> list[RobotRule] | None:
     path = "/robots.txt"
     for _ in range(4):
-        status, location, body, note = _fetch(pool, authority, path, deadline, robots=True)
-        if status in REDIRECTS and location:
-            path = _same_origin_path(origin + path, location, origin)
+        response = _fetch(pool, authority, path, deadline, robots=True)
+        if response.status in REDIRECTS and response.location:
+            path = _same_origin_path(origin + path, response.location, origin)
             if path:
                 continue
-        if status in (404, 410):
+        if response.status in (404, 410):
             return []
-        if body is not None and not note:
-            return _parse_robots(body)
+        if response.body is not None and not response.note:
+            return _parse_robots(response.body)
         break
     return None
 
 
-def crawl_site(url: str) -> SiteInventory:
+def _parse_target(url: str) -> SplitResult:
     candidate = url.strip()
     try:
-        target = _normalize_url(candidate if "://" in candidate else f"https://{candidate}")
+        return _normalize_url(candidate if "://" in candidate else f"https://{candidate}")
     except ValueError:
         raise SiteLensTargetError("Enter a valid HTTP or HTTPS website address without credentials, a query, or a custom port.") from None
-    origin = f"{target.scheme}://{target.netloc}"
-    result = SiteInventory(target=target.geturl(), pages=[])
 
-    deadline = monotonic() + CRAWL_SECONDS
-    with _open_pool(target) as pool:
+
+def _inspect_page(pool: HTTPConnectionPool, origin: str, authority: str, page: SitePage, deadline: float) -> list[str]:
+    try:
+        response = _fetch(pool, authority, page.path, deadline)
+    except (HTTPError, OSError):
+        page.note = "The page could not be read."
+        return []
+
+    page.status = response.status
+    page.note = response.note
+    page.content_type = response.content_type
+    base = origin + page.path
+    if response.status in REDIRECTS:
+        page.redirect = _same_origin_path(base, response.location or "", origin)
+        if page.redirect is None:
+            page.note = "Redirect destination is outside the crawl scope or missing."
+    if response.body is None:
+        return []
+
+    html = _NavigationParser()
+    try:
+        html.feed(response.body)
+        html.close()
+    except AssertionError:
+        page.note = "The HTML was malformed and could not be fully read."
+    page.title = " ".join("".join(html.title).split())[:180] or None
+    page.heading = " ".join("".join(html.heading).split())[:180] or None
+    page.description = html.description
+    page.language = html.language
+    if html.base:
         try:
-            rules = _robots_rules(pool, target.netloc, origin, deadline)
-        except (HTTPError, OSError):
-            rules = None
-        if rules is None:
-            result.notice = "SiteLens could not read the site's robots.txt policy."
-            return result
+            base = urljoin(base, html.base)
+        except ValueError:
+            pass
+    page.canonical = _same_origin_path(base, html.canonical or "", origin)
+    links = dict.fromkeys(
+        linked_path for href in html.links
+        if (linked_path := _same_origin_path(base, href, origin)) is not None
+    )
+    page.links = len(links)
+    return [] if html.nofollow else list(links)
 
-        pending = deque([(target.path, 0)])
-        known = {target.path}
-        while pending:
-            path, depth = pending.popleft()
-            if not _robots_allows(rules, path):
-                result.skipped_by_robots += 1
-                continue
-            if len(result.pages) >= MAX_PAGES or monotonic() >= deadline:
-                result.limit_reached = True
-                break
 
-            page = SitePage(path=path, depth=depth)
-            result.pages.append(page)
+@dataclass(frozen=True)
+class _PendingPage:
+    path: str
+    depth: int
+    found_on: str | None = None
+
+
+class SiteCrawl:
+    def __init__(self, url: str):
+        self.target = _parse_target(url)
+        self.origin = f"{self.target.scheme}://{self.target.netloc}"
+        self.id = uuid4().hex
+        self.last_used = monotonic()
+        self._pending = deque([_PendingPage(self.target.path, 0)])
+        self._known = {self.target.path}
+        self._skipped = 0
+        self._expected_batch: int | None = 0
+        self._last_batch: int | None = None
+        self._last_result: SiteInventory | None = None
+        self._partial: SiteInventory | None = None
+
+    def next_batch(self, batch: int) -> SiteInventory:
+        # Replaying the latest response lets clients recover after a lost response.
+        if self._last_result is not None and batch == self._last_batch:
+            return self._last_result
+        if batch != self._expected_batch:
+            raise SiteLensCrawlConflictError("This crawl batch is out of date.")
+
+        if self._partial is None:
+            self._partial = SiteInventory(target=self.target.geturl(), crawl_id=self.id, pages=[])
+        result = self._partial
+        self._scan_batch(result)
+        result.skipped_by_robots = self._skipped
+        result.pending_pages = len(self._pending)
+        result.limit_reached = bool(self._pending)
+        result.next_batch = batch + 1 if self._pending else None
+        self._expected_batch = result.next_batch
+        self._last_batch = batch
+        self._last_result = result
+        self._partial = None
+        if not self._pending:
+            self._known.clear()
+        return result
+
+    def _scan_batch(self, result: SiteInventory) -> None:
+        deadline = monotonic() + BATCH_SECONDS
+        authority = self.target.netloc
+        with _open_pool(self.target) as pool:
             try:
-                page.status, location, body, page.note = _fetch(pool, target.netloc, path, deadline)
+                rules = _robots_rules(pool, authority, self.origin, deadline)
             except (HTTPError, OSError):
-                page.note = "The page could not be read."
-                continue
+                rules = None
+            if rules is None:
+                result.notice = "SiteLens could not read the site's robots.txt policy."
+                self._pending.clear()
+                return
 
-            if page.status == 429:
-                result.notice = "The site rate limited requests, so SiteLens stopped the crawl."
-                break
-
-            if page.status in REDIRECTS:
-                page.redirect = _same_origin_path(origin + path, location or "", origin)
-                if page.redirect is None:
-                    page.note = "Redirect destination is outside the crawl scope or missing."
-                elif page.redirect not in known:
-                    known.add(page.redirect)
-                    pending.appendleft((page.redirect, depth))
-
-            if body is None:
-                continue
-            html = _NavigationParser()
-            try:
-                html.feed(body)
-                html.close()
-            except AssertionError:
-                page.note = "The HTML was malformed and could not be fully read."
-            page.title = " ".join("".join(html.title).split())[:180] or None
-            page.language = html.language
-            base = origin + path
-            if html.base:
-                try:
-                    base = urljoin(base, html.base)
-                except ValueError:
-                    pass
-            page.canonical = _same_origin_path(base, html.canonical or "", origin)
-            links = dict.fromkeys(
-                linked_path for href in html.links
-                if (linked_path := _same_origin_path(base, href, origin)) is not None
-            )
-            page.links = len(links)
-            if html.nofollow:
-                continue
-            for linked_path in links:
-                if linked_path in known:
+            next_request_at = monotonic() + MIN_REQUEST_INTERVAL
+            while self._pending and len(result.pages) < BATCH_PAGES and monotonic() < deadline:
+                item = self._pending[0]
+                if not _robots_allows(rules, item.path):
+                    self._skipped += 1
+                    self._pending.popleft()
                     continue
-                if depth >= MAX_DEPTH:
-                    result.limit_reached = True
-                    break
-                known.add(linked_path)
-                pending.append((linked_path, depth + 1))
 
-    if not result.pages and result.skipped_by_robots:
-        result.notice = "The starting page is disallowed by robots.txt."
-    return result
+                wait = next_request_at - monotonic()
+                if next_request_at >= deadline:
+                    break
+                if wait > 0:
+                    sleep(wait)
+                if monotonic() >= deadline:
+                    break
+
+                page = SitePage(path=item.path, depth=item.depth, found_on=item.found_on)
+                links = _inspect_page(pool, self.origin, authority, page, deadline)
+                next_request_at = monotonic() + MIN_REQUEST_INTERVAL
+                self._pending.popleft()
+                result.pages.append(page)
+                if page.status == 429:
+                    result.notice = "The site rate limited requests, so SiteLens stopped the crawl."
+                    self._pending.clear()
+                    break
+
+                if page.redirect and page.redirect not in self._known:
+                    self._known.add(page.redirect)
+                    self._pending.appendleft(_PendingPage(page.redirect, page.depth, page.path))
+                for linked_path in links:
+                    if linked_path not in self._known:
+                        self._known.add(linked_path)
+                        self._pending.append(_PendingPage(linked_path, page.depth + 1, page.path))
+
+        if self._last_result is None and not result.pages and not self._pending and self._skipped:
+            result.notice = "The starting page is disallowed by robots.txt."
+
+
+_crawl_lock = Lock()
+_crawls_by_owner: dict[int, SiteCrawl] = {}
+_busy_owners: set[int] = set()
+
+
+def _run_site_batch(
+    owner_id: int, batch: int, *, new: SiteCrawl | None = None, crawl_id: str | None = None,
+) -> SiteInventory:
+    with _crawl_lock:
+        stale_before = monotonic() - CRAWL_IDLE_SECONDS
+        for owner, crawl in list(_crawls_by_owner.items()):
+            if owner not in _busy_owners and crawl.last_used < stale_before:
+                del _crawls_by_owner[owner]
+
+        crawl = new if new is not None else _crawls_by_owner.get(owner_id)
+        if crawl is None or (new is None and crawl.id != crawl_id):
+            raise SiteLensCrawlMissingError("This crawl expired or was replaced. Start a new crawl.")
+        if owner_id in _busy_owners:
+            raise SiteLensCrawlConflictError("A crawl batch is already running.")
+        _busy_owners.add(owner_id)
+
+    try:
+        result = crawl.next_batch(batch)
+        with _crawl_lock:
+            _crawls_by_owner[owner_id] = crawl
+        return result
+    finally:
+        with _crawl_lock:
+            crawl.last_used = monotonic()
+            _busy_owners.remove(owner_id)
+
+
+def crawl_site(url: str, *, owner_id: int | None = None) -> SiteInventory:
+    crawl = SiteCrawl(url)
+    if owner_id is None:
+        return crawl.next_batch(0)
+    return _run_site_batch(owner_id, 0, new=crawl)
+
+
+def continue_site_crawl(owner_id: int, crawl_id: str, batch: int) -> SiteInventory:
+    return _run_site_batch(owner_id, batch, crawl_id=crawl_id)

@@ -1,5 +1,6 @@
 import asyncio
 import socket
+from contextlib import contextmanager
 from io import BytesIO
 from urllib.parse import urlsplit
 
@@ -15,12 +16,20 @@ from app.models.core import User
 
 
 def response(body="", *, status=200, content_type="text/html", headers=None):
-    return HTTPResponse(
-        body=BytesIO(body.encode()),
-        status=status,
-        headers={"Content-Type": content_type, **(headers or {})},
-        preload_content=False,
-    )
+    def make_response():
+        return HTTPResponse(
+            body=BytesIO(body.encode()),
+            status=status,
+            headers={"Content-Type": content_type, **(headers or {})},
+            preload_content=False,
+        )
+
+    return make_response
+
+
+@pytest.fixture(autouse=True)
+def disable_request_pacing(monkeypatch):
+    monkeypatch.setattr(site_lens, "MIN_REQUEST_INTERVAL", 0)
 
 
 class SitePool:
@@ -39,7 +48,7 @@ class SitePool:
         assert method == "GET"
         assert kwargs["redirect"] is False
         self.requests.append(url)
-        return self.responses[url]
+        return self.responses[url]()
 
     def close(self):
         self.closed = True
@@ -50,7 +59,9 @@ def test_inventory_follows_published_links_and_respects_scope(monkeypatch):
         "/robots.txt": response("User-agent: *\nDisallow: /private/\n", content_type="text/plain"),
         "/": response("""
             <html lang="en"><head><title>Support &amp; Docs</title>
+            <meta name="description" content="Guides &amp; examples">
             <base href="http://["/><link rel="canonical" href="home"></head><body>
+            <h1>Support <span>and documentation</span></h1>
             <a href="docs#start">Docs</a><a href="docs#api">API</a>
             <a href="/private/draft">Draft</a>
             <a href="/search?q=docs">Search</a>
@@ -75,12 +86,18 @@ def test_inventory_follows_published_links_and_respects_scope(monkeypatch):
     assert set(pages) == {"/", "/docs", "/out", "/guide"}
     assert pages["/"].title == "Support & Docs"
     assert pages["/"].language == "en"
+    assert pages["/"].description == "Guides & examples"
+    assert pages["/"].heading == "Support and documentation"
+    assert pages["/"].content_type == "text/html"
+    assert pages["/"].found_on is None
     assert urlsplit(pages["/"].canonical).path == "/home"
     assert pages["/"].depth == 0
     assert pages["/"].links
     assert pages["/docs"].status == 301
+    assert pages["/docs"].found_on == "/"
     assert urlsplit(pages["/docs"].redirect).path == "/guide"
     assert pages["/guide"].title == "Getting started"
+    assert pages["/guide"].found_on == "/docs"
     assert result.skipped_by_robots
     assert not result.limit_reached
 
@@ -111,22 +128,111 @@ def test_inventory_honors_crawler_specific_robots_patterns(monkeypatch):
     assert result.skipped_by_robots == 1
 
 
-def test_inventory_limits_link_depth(monkeypatch):
+def linked_site(page_count):
+    paths = ["/"] + [f"/page-{number}" for number in range(1, page_count)]
     responses = {
-        "/robots.txt": response(content_type="text/plain"),
-        "/": response('<a href="/page-1">Next</a>'),
+        "/robots.txt": response("User-agent: *\nDisallow: /draft", content_type="text/plain"),
     }
-    for number in range(1, 33):
-        responses[f"/page-{number}"] = response(f'<a href="/page-{number + 1}">Next</a>')
+    for index, path in enumerate(paths):
+        next_path = paths[(index + 1) % len(paths)]
+        responses[path] = response(
+            f'<title>Documentation</title><a href="{next_path}">Next</a><a href="/draft">Draft</a>',
+        )
+    return paths, responses
+
+
+def test_inventory_continues_beyond_first_batch_and_deduplicates_cycles(monkeypatch):
+    paths, responses = linked_site(37)
     pool = SitePool(responses)
+    monkeypatch.setattr(site_lens, "_open_pool", lambda target: pool)
+
+    crawl = site_lens.SiteCrawl("https://example.test/")
+    batch = 0
+    pages = []
+    for _ in range(len(paths)):
+        result = crawl.next_batch(batch)
+        pages.extend(result.pages)
+        if result.next_batch is None:
+            break
+        assert result.next_batch == batch + 1
+        assert result.pending_pages > 0
+        batch = result.next_batch
+    else:
+        pytest.fail("A finite navigation queue should finish")
+
+    assert batch > 0
+    assert [page.path for page in pages] == paths
+    assert [page.depth for page in pages] == list(range(len(paths)))
+    assert [page.found_on for page in pages] == [None, *paths[:-1]]
+    assert [path for path in pool.requests if path != "/robots.txt"] == paths
+    assert result.skipped_by_robots == 1
+    assert result.pending_pages == 0
+    assert not result.limit_reached
+
+
+def test_inventory_resumes_when_a_batch_runs_out_of_time(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(site_lens, "monotonic", lambda: now)
+    first_document = response('<a href="/next">Next</a>')
+
+    @contextmanager
+    def first_page():
+        nonlocal now
+        with first_document() as document:
+            yield document
+        now += site_lens.BATCH_SECONDS
+
+    pool = SitePool({
+        "/robots.txt": response(status=404),
+        "/": first_page,
+        "/next": response("<title>Next page</title>"),
+    })
+    monkeypatch.setattr(site_lens, "_open_pool", lambda target: pool)
+
+    crawl = site_lens.SiteCrawl("https://example.test/")
+    first = crawl.next_batch(0)
+    assert pool.requests == ["/robots.txt", "/"]
+    assert [page.path for page in first.pages] == ["/"]
+    assert first.pending_pages == 1
+    assert first.next_batch == 1
+
+    second = crawl.next_batch(first.next_batch)
+    assert [page.path for page in second.pages] == ["/next"]
+    assert second.pages[0].found_on == "/"
+    assert second.pending_pages == 0
+    assert second.next_batch is None
+
+
+def test_inventory_reports_truncated_page_content(monkeypatch):
+    prefix = '<a href="/next">Next</a>'
+    monkeypatch.setattr(site_lens, "MAX_BODY_BYTES", len(prefix))
+    pool = SitePool({
+        "/robots.txt": response(status=404),
+        "/": response(prefix + '<a href="/later">Later</a>'),
+        "/next": response(),
+    })
     monkeypatch.setattr(site_lens, "_open_pool", lambda target: pool)
 
     result = site_lens.crawl_site("https://example.test/")
 
-    assert [page.depth for page in result.pages] == list(range(len(result.pages)))
-    assert 1 < len(result.pages) < 32
-    assert "/page-32" not in pool.requests
-    assert result.limit_reached
+    assert [page.path for page in result.pages] == ["/", "/next"]
+    assert result.pages[0].note == "Response exceeded the size limit."
+
+
+def test_inventory_stops_on_site_rate_limiting(monkeypatch):
+    pool = SitePool({
+        "/robots.txt": response(status=404),
+        "/": response('<a href="/busy">First</a><a href="/next">Next</a>'),
+        "/busy": response(status=429),
+    })
+    monkeypatch.setattr(site_lens, "_open_pool", lambda target: pool)
+
+    result = site_lens.crawl_site("https://example.test/")
+
+    assert pool.requests == ["/robots.txt", "/", "/busy"]
+    assert [page.status for page in result.pages] == [200, 429]
+    assert result.next_batch is None
+    assert result.notice
 
 
 @pytest.mark.parametrize("addresses", [
@@ -166,7 +272,7 @@ def test_https_pool_keeps_original_identity_on_pinned_public_address(monkeypatch
         assert pool.assert_hostname == "example.test"
 
 
-def test_site_lens_api_requires_authentication_and_returns_inventory(monkeypatch):
+def test_site_lens_api_keeps_continuations_with_the_owner_and_replays_a_batch(monkeypatch):
     import app.main as main
 
     async def run_inline(handler, *args, **kwargs):
@@ -174,21 +280,22 @@ def test_site_lens_api_requires_authentication_and_returns_inventory(monkeypatch
 
     # This test uses an in-memory HTTP fixture and needs no AnyIO worker thread.
     monkeypatch.setattr("fastapi.routing.run_in_threadpool", run_inline)
+    monkeypatch.setattr(site_lens, "_crawls_by_owner", {})
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     SQLModel.metadata.create_all(engine)
     monkeypatch.setattr(main, "engine", engine)
-    pool = SitePool({
-        "/robots.txt": response(status=404),
-        "/": response("<title>Documentation</title>"),
-    })
+    _, responses = linked_site(37)
+    pool = SitePool(responses)
     monkeypatch.setattr(site_lens, "_open_pool", lambda target: pool)
 
     try:
         with Session(engine) as session:
             user = User(email="analyst@example.test", name="Analyst", hashed_password="unused")
-            session.add(user)
+            other_user = User(email="other@example.test", name="Other analyst", hashed_password="unused")
+            session.add_all([user, other_user])
             session.commit()
             token = main.create_auth_session(session, user.id)
+            other_token = main.create_auth_session(session, other_user.id)
 
         async def exercise():
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
@@ -201,13 +308,34 @@ def test_site_lens_api_requires_authentication_and_returns_inventory(monkeypatch
                 invalid = await client.post(endpoint, json={"url": "file:///etc/passwd"}, headers=headers)
                 assert invalid.status_code == 400
                 assert not pool.requests
-                return await client.post(endpoint, json=url, headers=headers)
+                result = await client.post(endpoint, json=url, headers=headers)
+                assert result.status_code == 200
+                inventory = result.json()
+                assert inventory["target"].rstrip("/") == "https://example.test"
+                assert inventory["pages"][0]["title"] == "Documentation"
+                assert isinstance(inventory["next_batch"], int)
 
-        result = asyncio.run(exercise())
-        assert result.status_code == 200
-        inventory = result.json()
-        assert inventory["target"].rstrip("/") == "https://example.test"
-        assert len(inventory["pages"]) == 1
-        assert inventory["pages"][0]["title"] == "Documentation"
+                next_endpoint = f"{endpoint}/{inventory['crawl_id']}/continue"
+                batch = {"batch": inventory["next_batch"]}
+                initial_requests = list(pool.requests)
+                denied = await client.post(next_endpoint, json=batch)
+                assert denied.status_code == 401
+                other_headers = {"Authorization": f"Bearer {other_token}"}
+                forbidden = await client.post(next_endpoint, json=batch, headers=other_headers)
+                assert forbidden.status_code in (403, 404)
+                assert pool.requests == initial_requests
+
+                continued = await client.post(next_endpoint, json=batch, headers=headers)
+                assert continued.status_code == 200
+                continued_paths = {page["path"] for page in continued.json()["pages"]}
+                assert continued_paths
+                assert continued_paths.isdisjoint(page["path"] for page in inventory["pages"])
+                requests_after_continue = list(pool.requests)
+                replayed = await client.post(next_endpoint, json=batch, headers=headers)
+                assert replayed.status_code == 200
+                assert replayed.json() == continued.json()
+                assert pool.requests == requests_after_continue
+
+        asyncio.run(exercise())
     finally:
         engine.dispose()

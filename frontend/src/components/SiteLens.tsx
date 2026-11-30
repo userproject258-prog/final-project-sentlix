@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { AlertCircle, Globe, LoaderCircle } from "lucide-react";
 import { DataTable } from "@/components/ui/DataTable";
 import { HoverCard } from "@/components/ui/HoverCard";
@@ -16,6 +16,10 @@ interface InventoriedPage {
   links: number;
   redirect: string | null;
   note: string | null;
+  found_on?: string | null;
+  description?: string | null;
+  heading?: string | null;
+  content_type?: string | null;
 }
 
 interface CrawlResult {
@@ -24,7 +28,12 @@ interface CrawlResult {
   skipped_by_robots: number;
   limit_reached: boolean;
   notice: string | null;
+  crawl_id?: string;
+  next_batch?: number | null;
+  pending_pages?: number;
 }
+
+const INVENTORY_PAGE_SIZE = 20;
 
 function hasPageError({ status }: InventoriedPage) {
   return status === null || status >= 400;
@@ -44,43 +53,127 @@ function PageStatus({ page }: { page: InventoriedPage }) {
   );
 }
 
+function PageDetails({ page }: { page: InventoriedPage }) {
+  const errorSource = hasPageError(page) ? page.found_on : null;
+  const metadata = [
+    ["Found on", errorSource ? null : page.found_on],
+    ["Main heading", page.heading],
+    ["Description", page.description],
+    ["Content type", page.content_type],
+  ].filter(([, value]) => value);
+
+  return (
+    <div className="min-w-40 space-y-1 text-xs text-slate-600">
+      {page.canonical && <p>Canonical <span className="break-all font-mono text-slate-900">{page.canonical}</span></p>}
+      {page.redirect && <p>Redirect to <span className="break-all font-mono text-slate-900">{page.redirect}</span></p>}
+      {page.note && <p>{page.note}</p>}
+      {errorSource && <p>Found on <span className="break-all font-mono text-slate-900">{errorSource}</span></p>}
+      {metadata.length > 0 && (
+        <details>
+          <summary className="cursor-pointer font-medium text-blue-700">Metadata <span className="sr-only">for {page.path}</span></summary>
+          <dl className="mt-2 space-y-1.5">
+            {metadata.map(([label, value]) => (
+              <div key={label}>
+                <dt className="font-medium text-slate-700">{label}</dt>
+                <dd className="break-words text-slate-900">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+      {!page.canonical && !page.redirect && !page.note && !errorSource && metadata.length === 0 && "—"}
+    </div>
+  );
+}
+
+function CrawlError({ message }: { message: string }) {
+  return (
+    <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
+      <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
+      <p>{message}</p>
+    </div>
+  );
+}
+
 export function SiteLens() {
   const [url, setUrl] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState<"start" | "continue" | null>(null);
   const [result, setResult] = useState<CrawlResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ action: "start" | "continue"; message: string } | null>(null);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [errorsOnly, setErrorsOnly] = useState(false);
 
-  async function runCrawl(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setLoading(true);
-    setResult(null);
+  async function requestBatch(continuation?: { id: string; batch: number }) {
+    if (loading) return;
+    const action = continuation ? "continue" : "start";
+    setLoading(action);
     setError(null);
 
     try {
-      const response = await apiFetch(`${API_URL}/api/devsecops/site-lens`, {
+      const endpoint = `${API_URL}/api/devsecops/site-lens`;
+      const response = await apiFetch(continuation ? `${endpoint}/${encodeURIComponent(continuation.id)}/continue` : endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url.trim() }),
+        body: JSON.stringify(continuation ? { batch: continuation.batch } : { url: url.trim() }),
       });
 
       if (!response.ok) {
         const data = await response.json().catch(() => null);
-        const fallback = response.status === 422 ? "Enter a valid website URL." : "Could not complete the crawl. Try again.";
-        setError(typeof data?.detail === "string" ? data.detail : fallback);
+        const fallback = response.status === 422 && !continuation
+          ? "Enter a valid website URL."
+          : "Could not complete this batch. Try again.";
+        setError({ action, message: typeof data?.detail === "string" ? data.detail : fallback });
         return;
       }
 
       const data = (await response.json()) as CrawlResult;
-      if (!Array.isArray(data?.pages)) throw new Error("Invalid SiteLens response");
-      setResult(data);
+      if (!Array.isArray(data?.pages) || (continuation && data.crawl_id !== continuation.id)) {
+        throw new Error("Invalid SiteLens response");
+      }
+      if (!continuation) {
+        setResult(data);
+        setPageIndex(0);
+        setErrorsOnly(false);
+      } else {
+        setResult((previous) => previous && previous.crawl_id === continuation.id && previous.next_batch === continuation.batch
+          ? { ...data, pages: [...previous.pages, ...data.pages] }
+          : previous);
+      }
     } catch {
-      setError("Could not load SiteLens results. Try again.");
+      setError({ action, message: "Could not load SiteLens results. Try again." });
     } finally {
-      setLoading(false);
+      setLoading(null);
     }
   }
 
-  const crawlNotice = result?.notice ?? (result?.limit_reached ? "The crawl reached its limit. The inventory may be partial." : null);
+  function runCrawl(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void requestBatch();
+  }
+
+  const { deepestPage, failedPages, brokenLinks, redirects } = useMemo(() => {
+    let deepestPage: InventoriedPage | null = null;
+    let brokenLinks = 0;
+    let redirects = 0;
+    const failedPages: InventoriedPage[] = [];
+
+    for (const page of result?.pages ?? []) {
+      if (!deepestPage || page.depth > deepestPage.depth) deepestPage = page;
+      if (hasPageError(page)) failedPages.push(page);
+      if (page.status === 404 || page.status === 410) brokenLinks++;
+      if (page.status === 301 || page.status === 302 || page.status === 303 || page.status === 307 || page.status === 308) redirects++;
+    }
+
+    return { deepestPage, failedPages, brokenLinks, redirects };
+  }, [result]);
+
+  const displayedPages = errorsOnly ? failedPages : result?.pages ?? [];
+  const visibleStart = pageIndex * INVENTORY_PAGE_SIZE;
+  const visibleEnd = Math.min(visibleStart + INVENTORY_PAGE_SIZE, displayedPages.length);
+  const continuation = result?.crawl_id && typeof result.next_batch === "number"
+    ? { id: result.crawl_id, batch: result.next_batch }
+    : undefined;
+  const crawlNotice = result?.notice ?? (result?.limit_reached && !continuation ? "The inventory may be partial." : null);
 
   return (
     <div className="space-y-5">
@@ -106,36 +199,31 @@ export function SiteLens() {
                 autoComplete="url"
                 spellCheck={false}
                 aria-describedby="site-lens-scope"
-                disabled={loading}
+                disabled={loading !== null}
                 required
                 className="w-full rounded-md border border-slate-300 bg-white py-2.5 pl-9 pr-3.5 text-sm font-mono text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 disabled:text-slate-500"
               />
             </div>
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading !== null}
               className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
             >
-              {loading && <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />}
-              {loading ? "Crawling pages…" : "Start crawl"}
+              {loading === "start" && <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />}
+              {loading === "start" ? "Crawling pages…" : "Start crawl"}
             </button>
           </div>
           <p id="site-lens-scope" className="text-xs text-slate-600">
-            Use a website you have permission to review. SiteLens follows links within the same origin and respects robots.txt.
+            Use a website you have permission to review. SiteLens follows same-origin links and respects robots.txt. Continue in batches until the queue is empty.
           </p>
         </form>
       </HoverCard>
 
       <div role="status" className="sr-only">
-        {loading ? "SiteLens crawl in progress." : result && `Crawl complete. ${result.pages.length} URLs checked.`}
+        {loading ? "SiteLens crawl in progress." : result && `${result.pages.length} URLs checked.${continuation ? " More pages are available to crawl." : ""}`}
       </div>
 
-      {error && (
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
-          <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
-          <p>{error}</p>
-        </div>
-      )}
+      {error?.action === "start" && <CrawlError message={error.message} />}
 
       {result && (
         <HoverCard accent="indigo" ariaLabelledBy="site-lens-inventory-title">
@@ -151,21 +239,34 @@ export function SiteLens() {
               </div>
               <div className="flex items-baseline gap-1.5">
                 <dt className="text-slate-600">URLs with errors</dt>
-                <dd className="font-mono font-semibold text-slate-900">{result.pages.filter(hasPageError).length}</dd>
+                <dd className="font-mono font-semibold text-slate-900">{failedPages.length}</dd>
               </div>
               <div className="flex items-baseline gap-1.5">
                 <dt className="text-slate-600">Skipped by robots.txt</dt>
                 <dd className="font-mono font-semibold text-slate-900">{result.skipped_by_robots}</dd>
               </div>
             </dl>
-            {crawlNotice && <p className="text-xs text-amber-800">{crawlNotice}</p>}
+            {failedPages.length > 0 && (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={errorsOnly}
+                  onChange={(event) => {
+                    setErrorsOnly(event.target.checked);
+                    setPageIndex(0);
+                  }}
+                  className="accent-blue-700"
+                />
+                Show only URLs with errors
+              </label>
+            )}
           </div>
 
           {result.pages.length === 0 ? (
             <p className="px-5 py-8 text-center text-xs text-slate-600">No pages were checked.</p>
           ) : (
             <DataTable
-              data={result.pages}
+              data={displayedPages.slice(visibleStart, visibleEnd)}
               keyExtractor={(page) => page.path}
               columns={[
                 {
@@ -181,20 +282,64 @@ export function SiteLens() {
                 { header: "Depth", accessor: "depth", className: "tabular-nums" },
                 { header: "Internal links", accessor: "links", className: "tabular-nums" },
                 { header: "Language", accessor: (page) => page.language ?? "—" },
-                {
-                  header: "Canonical, redirect and notes",
-                  accessor: (page) => (
-                    <div className="min-w-40 space-y-1 text-xs text-slate-600">
-                      {page.canonical && <p>Canonical <span className="break-all font-mono text-slate-900">{page.canonical}</span></p>}
-                      {page.redirect && <p>Redirect to <span className="break-all font-mono text-slate-900">{page.redirect}</span></p>}
-                      {page.note && <p>{page.note}</p>}
-                      {!page.canonical && !page.redirect && !page.note && "—"}
-                    </div>
-                  ),
-                },
+                { header: "Page details", accessor: (page) => <PageDetails page={page} /> },
               ]}
             />
           )}
+          {displayedPages.length > INVENTORY_PAGE_SIZE && (
+            <nav aria-label="Page inventory pagination" className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs text-slate-600">
+              <p>{visibleStart + 1}–{visibleEnd} of {displayedPages.length} URLs</p>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setPageIndex(pageIndex - 1)} disabled={pageIndex === 0} className="rounded-md border border-slate-300 px-3 py-1.5 font-medium hover:bg-slate-50 disabled:opacity-50">
+                  Previous
+                </button>
+                <button type="button" onClick={() => setPageIndex(pageIndex + 1)} disabled={visibleEnd >= displayedPages.length} className="rounded-md border border-slate-300 px-3 py-1.5 font-medium hover:bg-slate-50 disabled:opacity-50">
+                  Next
+                </button>
+              </div>
+            </nav>
+          )}
+        </HoverCard>
+      )}
+
+      {result && (deepestPage || crawlNotice || continuation) && (
+        <HoverCard accent="blue" ariaLabelledBy="site-lens-summary-title">
+          <div className="space-y-3 p-5">
+            <h3 id="site-lens-summary-title" className="text-sm font-semibold text-slate-900">Crawl summary</h3>
+            {deepestPage && (
+              <dl className="grid gap-3 text-xs sm:grid-cols-3">
+                <div>
+                  <dt className="text-slate-600">Deepest link level</dt>
+                  <dd className="mt-1 break-all font-mono font-semibold text-slate-900">{deepestPage.depth} · {deepestPage.path}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-600">Missing pages (404 or 410)</dt>
+                  <dd className="mt-1 font-mono font-semibold text-slate-900">{brokenLinks}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-600">Redirects</dt>
+                  <dd className="mt-1 font-mono font-semibold text-slate-900">{redirects}</dd>
+                </div>
+              </dl>
+            )}
+            {crawlNotice && <p className="text-xs text-amber-800">{crawlNotice}</p>}
+            {!continuation && !crawlNotice && <p className="text-xs text-slate-600">Crawl complete. All queued URLs were processed.</p>}
+            {continuation && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                <p className="text-xs text-slate-600">{result.pending_pages ?? 0} discovered URLs awaiting review</p>
+                <button
+                  type="button"
+                  onClick={() => void requestBatch(continuation)}
+                  disabled={loading !== null}
+                  className="inline-flex items-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  {loading === "continue" && <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />}
+                  {loading === "continue" ? "Crawling pages…" : "Continue crawl"}
+                </button>
+              </div>
+            )}
+            {error?.action === "continue" && <CrawlError message={error.message} />}
+          </div>
         </HoverCard>
       )}
     </div>

@@ -1466,7 +1466,15 @@ async def trigger_pipeline_webhook(request: Request):
 # ==============================================================================
 # DEVSECOPS CREWAI AUDIT TOOL ENDPOINTS
 # ==============================================================================
-from app.devsecops.site_lens import MAX_URL_LENGTH, SiteInventory, SiteLensTargetError, crawl_site
+from app.devsecops.site_lens import (
+    MAX_URL_LENGTH,
+    SiteInventory,
+    SiteLensCrawlConflictError,
+    SiteLensCrawlMissingError,
+    SiteLensTargetError,
+    continue_site_crawl,
+    crawl_site,
+)
 from app.devsecops.service import (
     start_audit_run,
     next_guided_stage,
@@ -1488,12 +1496,30 @@ class SiteLensRequest(BaseModel):
     url: str = Field(min_length=1, max_length=MAX_URL_LENGTH)
 
 
+class SiteLensContinueRequest(BaseModel):
+    batch: int = Field(ge=1)
+
+
 @app.post("/api/devsecops/site-lens")
-def devsecops_site_lens(req: SiteLensRequest) -> SiteInventory:
+def devsecops_site_lens(req: SiteLensRequest, request: Request) -> SiteInventory:
     try:
-        return crawl_site(req.url)
+        return crawl_site(req.url, owner_id=request.state.user_id)
     except SiteLensTargetError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SiteLensCrawlConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/devsecops/site-lens/{crawl_id}/continue")
+def devsecops_continue_site_lens(crawl_id: str, req: SiteLensContinueRequest, request: Request) -> SiteInventory:
+    try:
+        return continue_site_crawl(request.state.user_id, crawl_id, req.batch)
+    except SiteLensTargetError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SiteLensCrawlMissingError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SiteLensCrawlConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/devsecops/audit/status")
